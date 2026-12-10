@@ -575,6 +575,13 @@ fn mix(
                 break;
             };
             if frame.received.elapsed() >= OUTPUT_IDLE {
+                // A stale frame means the mixer was blocked (for example while a Bluetooth
+                // output resumes), not that the Sender went away: keep a known stream alive,
+                // but never play stale audio or open output for a stream that only has
+                // stale frames.
+                if let Some(stream) = streams.get_mut(&frame.stream) {
+                    stream.seen = Instant::now();
+                }
                 continue;
             }
             if !streams.contains_key(&frame.stream) {
@@ -593,7 +600,9 @@ fn mix(
             }
             let stream = streams.get_mut(&frame.stream).unwrap();
             stream.jitter.push(frame.sequence, frame.opus);
-            stream.seen = frame.received;
+            // Measure idleness from when the mixer drained the frame: time spent blocked
+            // on a slow-starting output must not expire a live stream.
+            stream.seen = Instant::now();
         }
         streams.retain(|_, stream| stream.seen.elapsed() < OUTPUT_IDLE);
         if streams.is_empty() {
@@ -867,6 +876,76 @@ mod tests {
         stop.store(true, Ordering::Release);
         sender.join().unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn slow_starting_output_does_not_restart_a_live_stream() {
+        use std::sync::atomic::AtomicUsize;
+        #[derive(Default)]
+        struct Counts {
+            starts: AtomicUsize,
+            writes: AtomicUsize,
+            closes: AtomicUsize,
+        }
+        // Like a Bluetooth sink resuming from suspend: the first write blocks well past
+        // OUTPUT_IDLE, then the device consumes in real time.
+        struct Output(Arc<Counts>);
+        impl Playback for Output {
+            fn start(&mut self) -> Result<(), String> {
+                self.0.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn write(&mut self, _: &[u8]) -> std::io::Result<()> {
+                let first = self.0.writes.fetch_add(1, Ordering::SeqCst) == 0;
+                thread::sleep(if first { OUTPUT_IDLE * 3 } else { TICK });
+                Ok(())
+            }
+            fn close(&mut self) {
+                self.0.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let counts = Arc::new(Counts::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(MIX_QUEUE);
+        let (worker_counts, worker_stop) = (counts.clone(), stop.clone());
+        let worker = thread::spawn(move || {
+            mix(
+                rx,
+                Output(worker_counts),
+                &worker_stop,
+                &Mutex::new(Status::default()),
+            )
+            .unwrap()
+        });
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
+        let mut encoded = [0; 1000];
+        let size = encoder.encode(&[0; PCM_SAMPLES], &mut encoded).unwrap();
+        let started = Instant::now();
+        let mut sequence = 0;
+        // A Sender that keeps streaming in real time, like the receive thread does.
+        while started.elapsed() < OUTPUT_IDLE * 6 {
+            let _ = tx.try_send(Frame {
+                stream: [1; 16],
+                sequence,
+                opus: encoded[..size].to_vec(),
+                received: Instant::now(),
+            });
+            sequence += 1;
+            thread::sleep(TICK);
+        }
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!(
+            counts.starts.load(Ordering::SeqCst),
+            1,
+            "output was restarted"
+        );
+        assert!(
+            counts.writes.load(Ordering::SeqCst) > 10,
+            "output never resumed"
+        );
+        // The single close is the shutdown at stop.
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
     }
 
     #[test]
