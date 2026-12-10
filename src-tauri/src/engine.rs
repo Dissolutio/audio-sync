@@ -354,6 +354,7 @@ struct Frame {
     stream: [u8; 16],
     sequence: u64,
     opus: Vec<u8>,
+    received: Instant,
 }
 
 fn host(
@@ -405,6 +406,7 @@ fn receive(
     let mut reply_budget = 8;
     let mut refill = Instant::now();
     let mut last_audio = None;
+    let mut output_idle = true;
     while !stop.load(Ordering::Acquire) {
         if mixer.is_finished() {
             return Err("Audio output stopped.".into());
@@ -451,10 +453,12 @@ fn receive(
                     }
                     peer.seen = Instant::now();
                     last_audio = Some(Instant::now());
+                    output_idle = false;
                     let frame = Frame {
                         stream: packet.stream,
                         sequence: u64::from_be_bytes(packet.payload[16..24].try_into().unwrap()),
                         opus: packet.payload[24..].to_vec(),
+                        received: Instant::now(),
                     };
                     match tx.try_send(frame) {
                         Ok(()) | Err(TrySendError::Full(_)) => {}
@@ -466,8 +470,11 @@ fn receive(
         peers.retain(|_, peer| peer.seen.elapsed() < TIMEOUT);
         status.lock().unwrap().peers = peers.len();
         if last_audio.is_some_and(|seen: Instant| seen.elapsed() >= OUTPUT_IDLE) {
-            processes.stop_playback();
             last_audio = None;
+            output_idle = true;
+        }
+        if output_idle {
+            processes.stop_playback();
         }
     }
     Ok(())
@@ -567,6 +574,9 @@ fn mix(
             } else {
                 break;
             };
+            if frame.received.elapsed() >= OUTPUT_IDLE {
+                continue;
+            }
             if !streams.contains_key(&frame.stream) {
                 if streams.len() >= MAX_PEERS {
                     continue;
@@ -583,7 +593,7 @@ fn mix(
             }
             let stream = streams.get_mut(&frame.stream).unwrap();
             stream.jitter.push(frame.sequence, frame.opus);
-            stream.seen = Instant::now();
+            stream.seen = frame.received;
         }
         streams.retain(|_, stream| stream.seen.elapsed() < OUTPUT_IDLE);
         if streams.is_empty() {
@@ -755,6 +765,7 @@ mod tests {
                         stream: [peer; 16],
                         sequence: sequence as u64,
                         opus: opus.clone(),
+                        received: Instant::now(),
                     })
                     .unwrap();
                 }
@@ -817,6 +828,13 @@ mod tests {
         let worker = thread::spawn(move || {
             mix(rx, Output(worker_counts), &worker_stop, &worker_status).unwrap()
         });
+        tx.send(Frame {
+            stream: [1; 16],
+            sequence: 0,
+            opus: vec![0],
+            received: Instant::now() - OUTPUT_IDLE,
+        })
+        .unwrap();
         thread::sleep(Duration::from_millis(50));
         assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
         let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
@@ -831,6 +849,7 @@ mod tests {
                     stream: [1; 16],
                     sequence,
                     opus: encoded[..size].to_vec(),
+                    received: Instant::now(),
                 });
                 sequence += 1;
                 thread::sleep(TICK);
