@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Audio Sync</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Audio Sync</h1>
+      <p>One pair of headphones. Audio from your laptops.</p>
+      <form id="settings">
+        <label for="role">This laptop</label>
+        <select id="role">
+          <option value="host">Host — receive and mix</option>
+          <option value="sender">Sender — stream desktop audio</option>
+        </select>
+        <label for="key">Shared pairing key</label>
+        <input id="key" type="password" maxlength="64" required
+          pattern="[a-fA-F0-9]{64}" autocomplete="off" spellcheck="false"
+          aria-describedby="key-help" />
+        <button id="generate" type="button">Generate new key</button>
+        <button id="reveal" type="button">Show key</button>
+        <small id="key-help">Generate on the Host, then securely copy the same key to each Sender.
+          Keys stay in memory and are forgotten when you quit.</small>
+        <label for="host">Host IPv4 address (Sender only, optional)</label>
+        <input id="host" type="text" placeholder="Leave empty for automatic LAN discovery"
+          autocomplete="off" spellcheck="false" />
+        <button id="toggle" type="submit">Turn ON</button>
+      </form>
+      <p id="status" role="status" aria-live="polite">OFF — normal desktop audio</p>
+      <p id="error" role="alert"></p>
+      <section>
+        <h2>Host setup</h2>
+        <p>Pair Bluetooth headphones only with the Host and select them as its system output
+          <strong>before turning ON</strong>. Connect up to four Linux Senders on the same LAN.</p>
+        <p>For Spotify, run the Spotify desktop app on the Host. On Android, select that
+          laptop in Spotify Connect. The phone is a remote, not an audio source.</p>
+      </section>
+      <small>Linux · PulseAudio / PipeWire-Pulse · Closing this window keeps the tray running.
+        Use OFF or Quit to restore Sender audio. OFF stops audio and network work.</small>
+      <button id="hide" type="button">Hide to tray</button>
+    </main>
+  </body>
+</html>

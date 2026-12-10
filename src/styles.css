@@ -1,0 +1,19 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #e9edf5;
+  background: #18202d;
+  font-synthesis: none;
+}
+body { margin: 0; }
+main { max-width: 440px; margin: auto; padding: 20px; }
+h1 { margin: 0; }
+h2 { font-size: 1rem; }
+p, small { line-height: 1.4; }
+label, small { display: block; margin-top: 10px; }
+select, input { box-sizing: border-box; width: 100%; padding: 9px; margin: 5px 0; }
+button { cursor: pointer; padding: 8px 12px; margin: 7px 4px 0 0; }
+button:disabled { cursor: default; opacity: .6; }
+#toggle { width: 100%; background: #acf1c5; border: 0; font-weight: bold; }
+#status { font-weight: bold; }
+#error { color: #ffb6b6; overflow-wrap: anywhere; }
+small { font-size: .78rem; color: #bdc9dc; }
