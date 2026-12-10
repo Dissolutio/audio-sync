@@ -13,7 +13,8 @@
         "title": "Audio Sync",
         "width": 520,
         "height": 650,
-        "resizable": false
+        "resizable": false,
+        "visible": false
       }
     ],
     "security": {

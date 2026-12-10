@@ -5,8 +5,25 @@ const role = document.querySelector("#role");
 const key = document.querySelector("#key");
 const toggle = document.querySelector("#toggle");
 const error = document.querySelector("#error");
+const autostart = document.querySelector("#autostart");
+const settingsFeedback = document.querySelector("#settings-feedback");
 let active = false;
 let busy = false;
+let statusError = "";
+let commandError = "";
+
+function showCommandError(message) {
+  commandError = message;
+  error.textContent = commandError || statusError;
+}
+
+function currentConfig() {
+  return {
+    role: role.value,
+    key: key.value.trim(),
+    host: role.value === "sender" ? document.querySelector("#host").value.trim() || null : null,
+  };
+}
 
 async function refresh() {
   try {
@@ -17,16 +34,20 @@ async function refresh() {
     for (const id of ["role", "key", "generate", "reveal", "host"]) {
       document.getElementById(id).disabled = active || busy;
     }
+    for (const id of ["save-settings", "forget-key"]) {
+      document.getElementById(id).disabled = active || busy;
+    }
     // OFF must work even when a disabled input is empty or invalid.
     form.noValidate = active;
     document.querySelector("#status").textContent = state.recovery_required
       ? "Recovery required — reconnect an output, then turn OFF"
       : state.active
-        ? `ON — ${state.role} · ${state.peers} connected peer(s)`
+        ? `ON — ${state.role}${state.network_state ? ` · ${state.network_state}` : ""} · ${state.peers} connected peer(s)`
         : "OFF — normal desktop audio";
-    if (state.error) error.textContent = state.error;
+    statusError = state.error || "";
+    error.textContent = commandError || statusError;
   } catch (failure) {
-    error.textContent = String(failure);
+    showCommandError(String(failure));
   }
 }
 
@@ -35,24 +56,63 @@ form.addEventListener("submit", async (event) => {
   if (busy) return;
   busy = true;
   toggle.disabled = true;
-  error.textContent = "";
+  showCommandError("");
   try {
     if (active) {
       await invoke("stop");
     } else {
       key.type = "password";
       document.querySelector("#reveal").textContent = "Show key";
-      await invoke("start", { config: {
-        role: role.value,
-        key: key.value.trim(),
-        host: role.value === "sender" ? document.querySelector("#host").value.trim() || null : null,
-      } });
+      await invoke("save_config", { config: currentConfig(), rememberKey: true });
+      await invoke("start", { config: currentConfig() });
     }
   } catch (failure) {
-    error.textContent = String(failure);
+    showCommandError(String(failure));
   } finally {
     busy = false;
     await refresh();
+  }
+});
+
+document.querySelector("#save-settings").addEventListener("click", async () => {
+  if (busy) return;
+  showCommandError("");
+  settingsFeedback.textContent = "";
+  if (!form.checkValidity()) {
+    form.reportValidity();
+    return;
+  }
+  try {
+    await invoke("save_config", { config: currentConfig(), rememberKey: true });
+    settingsFeedback.textContent = "Settings and pairing key saved on this device.";
+  } catch (failure) {
+    showCommandError(String(failure));
+  }
+});
+
+document.querySelector("#forget-key").addEventListener("click", async () => {
+  showCommandError("");
+  settingsFeedback.textContent = "";
+  try {
+    await invoke("forget_key");
+    key.value = "";
+    settingsFeedback.textContent = "Saved pairing key forgotten.";
+  } catch (failure) {
+    showCommandError(String(failure));
+  }
+});
+
+autostart.addEventListener("change", async () => {
+  showCommandError("");
+  settingsFeedback.textContent = "";
+  try {
+    await invoke("set_autostart", { enabled: autostart.checked });
+    settingsFeedback.textContent = autostart.checked
+      ? "Audio Sync will start at login and turn ON using saved settings."
+      : "Audio Sync will not start at login.";
+  } catch (failure) {
+    autostart.checked = !autostart.checked;
+    showCommandError(String(failure));
   }
 });
 
@@ -60,7 +120,7 @@ document.querySelector("#generate").addEventListener("click", async () => {
   try {
     key.value = await invoke("pairing_key");
   } catch (failure) {
-    error.textContent = String(failure);
+    showCommandError(String(failure));
   }
 });
 
@@ -77,4 +137,20 @@ setInterval(() => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void refresh();
 });
-void refresh();
+
+async function initialize() {
+  try {
+    const saved = await invoke("load_config");
+    if (saved.config) {
+      role.value = saved.config.role ?? role.value;
+      key.value = saved.config.key ?? "";
+      document.querySelector("#host").value = saved.config.host ?? "";
+    }
+    autostart.checked = Boolean(saved.autostart);
+  } catch (failure) {
+    showCommandError(String(failure));
+  }
+  await refresh();
+}
+
+void initialize();

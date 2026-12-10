@@ -253,6 +253,15 @@ impl Processes {
     pub fn stop(&self) {
         let mut state = self.0.lock().unwrap();
         state.stopped = true;
+        Self::terminate(&mut state);
+    }
+
+    pub fn cleanup(&self) {
+        let mut state = self.0.lock().unwrap();
+        Self::terminate(&mut state);
+    }
+
+    fn terminate(state: &mut Children) {
         for (_, child) in state.children.iter_mut() {
             let _ = child.kill();
         }

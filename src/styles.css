@@ -13,7 +13,10 @@ label, small { display: block; margin-top: 10px; }
 select, input { box-sizing: border-box; width: 100%; padding: 9px; margin: 5px 0; }
 button { cursor: pointer; padding: 8px 12px; margin: 7px 4px 0 0; }
 button:disabled { cursor: default; opacity: .6; }
+.option { display: flex; align-items: center; gap: 8px; }
+.option input { width: auto; margin: 0; }
 #toggle { width: 100%; background: #acf1c5; border: 0; font-weight: bold; }
 #status { font-weight: bold; }
+#settings-feedback { min-height: 1em; }
 #error { color: #ffb6b6; overflow-wrap: anywhere; }
 small { font-size: .78rem; color: #bdc9dc; }
