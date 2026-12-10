@@ -28,6 +28,48 @@ Run these commands from the repository root. `npm run tauri build` creates nativ
 packages. AppImages still require the audio utilities and a running audio server.
 The application starts OFF and does not request microphone access.
 
+### Pop!_OS 22.04 / Ubuntu 22.04
+
+On both laptops, enable the Ubuntu Universe and updates repositories, then install
+the [Tauri v2 Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux)
+and audio dependencies:
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev librsvg2-dev patchelf libopus-dev \
+  pulseaudio-utils curl wget file libssl-dev libxdo-dev
+```
+
+Install **Rust 1.88 or newer** using [rustup](https://rustup.rs/); 22.04's apt
+`rustc` is too old for this project's 2024 edition, `as_chunks`, and let-chains.
+Install **Node.js 18 or newer** (with npm) using
+[nvm](https://github.com/nvm-sh/nvm#installing-and-updating) or
+[NodeSource](https://github.com/nodesource/distributions#installation-instructions);
+22.04's default apt Node.js is version 12, too old for `@tauri-apps/cli` v2.
+Open a new shell if needed, check `rustc --version` and `node --version`, then
+run `npm install --package-lock=false` and `npm run tauri dev` from the repository
+root.
+
+The 22.04 `pulseaudio-utils` package (15.99.1) supports `pactl --format=json`
+and `pactl get-default-sink`, and works with PipeWire's `pipewire-pulse`. If no
+tray icon appears on Pop's GNOME shell, install
+`gnome-shell-extension-appindicator` and enable the AppIndicator extension in
+GNOME Extensions (log out and back in if needed).
+
+Pop!_OS ships with `ufw` inactive; check with `sudo ufw status`. If enabled,
+allow UDP 45873 for discovery, including multicast to `239.255.73.21`, and
+dynamic unicast UDP ports in both directions between the trusted LAN laptops.
+Do not open these ports to the Internet. See the transport notes below for
+multicast restrictions and the direct-address fallback.
+
+## Recommended two-laptop setup
+
+Use the laptop paired with the earbuds as the permanent **Host** and the other
+laptop as the **Sender**. While streaming, the Sender's normally routed audio
+is redirected to the Host, so its speakers are silent; applications pinned to
+other outputs are not automatically moved.
+
 ## Use
 
 1. On the Host, select **Host**, generate a pairing key, and turn ON. Pair your
@@ -105,6 +147,13 @@ requirements belong to the Spotify client, not this application.
   Wi-Fi, and especially Bluetooth output add latency. Cross-device/sample-accurate
   synchronization and acoustic echo cancellation are not implemented. Hardware
   latency and PipeWire compatibility need testing on your actual devices.
+
+### Latency expectations
+
+Expect roughly **30–50 ms** for the LAN path, plus approximately **150–250 ms**
+for Bose QuietComfort Earbuds over Bluetooth A2DP. Actual latency varies. The
+Bluetooth delay also applies to the Host's own audio; the Sender adds the LAN
+delay on top, so video played on the Sender may have a slight lip-sync offset.
 
 ## Validation
 
