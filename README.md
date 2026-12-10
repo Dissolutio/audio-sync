@@ -98,7 +98,9 @@ requirements belong to the Spotify client, not this application.
   frames total, and each peer's jitter queue to three frames; overflow drops frames.
   These limits exclude audio-server/device buffers, including Bluetooth buffering,
   which are controlled by the system. The player is removed after 250 ms without
-  received frames, allowing the sink to idle.
+  received frames, allowing the sink to idle. Host playback requires a Linux kernel
+  that can create a 4096-byte pipe (normally a 4 KiB page size); on systems with
+  larger minimum pipe sizes it waits for output instead of allowing extra buffering.
 - The target is roughly **30–50 ms LAN latency**, not a guarantee. OS buffering,
   Wi-Fi, and especially Bluetooth output add latency. Cross-device/sample-accurate
   synchronization and acoustic echo cancellation are not implemented. Hardware
