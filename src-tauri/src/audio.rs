@@ -213,7 +213,7 @@ impl Processes {
         Ok(stdout)
     }
 
-    pub fn playback(&self, sink: &str) -> Result<ChildStdin, String> {
+    pub fn playback(&self) -> Result<ChildStdin, String> {
         let mut state = self.0.lock().unwrap();
         if state.stopped {
             return Err("Session has stopped.".into());
@@ -227,7 +227,6 @@ impl Processes {
                 "--latency-msec=10",
                 "--process-time-msec=10",
                 "--client-name=AudioSync",
-                &format!("--device={sink}"),
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -235,8 +234,26 @@ impl Processes {
             .spawn()
             .map_err(|e| format!("Cannot start paplay: {e}"))?;
         let stdin = child.stdin.take().ok_or("Missing playback pipe.")?;
+        if let Err(error) = Self::bound_playback_pipe(&stdin) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         state.children.push(("paplay", child));
         Ok(stdin)
+    }
+
+    pub fn stop_playback(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(index) = state
+            .children
+            .iter()
+            .position(|(name, _)| *name == "paplay")
+        {
+            let (_, mut child) = state.children.swap_remove(index);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -248,6 +265,29 @@ impl Processes {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bound_playback_pipe(stdin: &ChildStdin) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+        }
+        const F_SETPIPE_SZ: std::ffi::c_int = 1031;
+        const PIPE_BYTES: std::ffi::c_int = 4096;
+        // Linux rounds to a page; reject larger pipes rather than silently increasing latency.
+        let size = unsafe { fcntl(stdin.as_raw_fd(), F_SETPIPE_SZ, PIPE_BYTES) };
+        if size != PIPE_BYTES {
+            return Err(format!(
+                "Cannot bound playback pipe to 4096 bytes (result {size})."
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn bound_playback_pipe(_: &ChildStdin) -> Result<(), String> {
+        Err("Playback requires Linux.".into())
     }
 
     pub fn stop(&self) {
@@ -280,9 +320,28 @@ mod tests {
         let processes = Processes::default();
         processes.stop();
         assert!(processes.capture("unused.monitor").is_err());
-        assert!(processes.playback("unused").is_err());
+        assert!(processes.playback().is_err());
         processes.stop();
         assert!(processes.0.lock().unwrap().children.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn playback_pipe_blocks_after_4096_bytes() {
+        use std::{io::Write, thread, time::Duration};
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        Processes::bound_playback_pipe(&stdin).unwrap();
+        let writer = thread::spawn(move || stdin.write_all(&[0; 8192]));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!writer.is_finished());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(writer.join().unwrap().is_err());
     }
 
     #[test]
@@ -291,14 +350,14 @@ mod tests {
         let journal = journal_path().unwrap().with_file_name("test-routing.json");
         let original = default_sink().unwrap();
         let processes = Processes::default();
-        let mut existing = processes.playback(&original).unwrap();
+        let mut existing = processes.playback().unwrap();
         use std::{io::Write, thread, time::Duration};
         existing.write_all(&[0; 7680]).unwrap();
         thread::sleep(Duration::from_millis(100));
         let monitor = route_sender(&journal).unwrap();
         let virtual_sink = monitor.strip_suffix(".monitor").unwrap();
         assert_eq!(pactl(&["get-default-sink"]).unwrap(), virtual_sink);
-        let mut new_stream = processes.playback(virtual_sink).unwrap();
+        let mut new_stream = processes.playback().unwrap();
         new_stream.write_all(&[0; 7680]).unwrap();
         thread::sleep(Duration::from_millis(100));
         let index = sink_index(&list("sinks").unwrap(), virtual_sink).unwrap();

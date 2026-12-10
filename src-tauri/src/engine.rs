@@ -22,6 +22,10 @@ use std::{
 const TICK: Duration = Duration::from_millis(10);
 const MAX_PEERS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(3);
+const OUTPUT_IDLE: Duration = Duration::from_millis(250);
+const OUTPUT_RETRY_MIN: Duration = Duration::from_millis(250);
+const OUTPUT_RETRY_MAX: Duration = Duration::from_secs(2);
+const MIX_QUEUE: usize = MAX_PEERS * 3;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +49,7 @@ pub struct Status {
     pub role: Option<Role>,
     pub peers: usize,
     pub error: Option<String>,
+    pub output_waiting: bool,
 }
 
 pub struct Controller {
@@ -89,8 +94,6 @@ impl Controller {
             );
         }
         let wire = Wire::new(&config.key)?;
-        // Validate output and tools before any routing changes.
-        let output = audio::default_sink()?;
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
         socket
             .set_read_timeout(Some(TICK))
@@ -118,7 +121,6 @@ impl Controller {
                     socket,
                     discovery.unwrap(),
                     wire,
-                    &output,
                     &thread_stop,
                     &thread_processes,
                     &status,
@@ -358,15 +360,25 @@ fn host(
     socket: UdpSocket,
     discovery: UdpSocket,
     mut wire: Wire,
-    output: &str,
     stop: &Arc<AtomicBool>,
     processes: &Processes,
-    status: &Mutex<Status>,
+    status: &Arc<Mutex<Status>>,
 ) -> Result<(), String> {
-    let playback = processes.playback(output)?;
-    let (tx, rx) = mpsc::sync_channel(32);
+    let (tx, rx) = mpsc::sync_channel(MIX_QUEUE);
     let mixer_stop = stop.clone();
-    let mixer = thread::spawn(move || mix(rx, playback, &mixer_stop));
+    let mixer_processes = processes.clone();
+    let mixer_status = status.clone();
+    let mixer = thread::spawn(move || {
+        mix(
+            rx,
+            ProcessPlayback {
+                processes: mixer_processes,
+                stdin: None,
+            },
+            &mixer_stop,
+            &mixer_status,
+        )
+    });
     let result = receive(
         &socket, &discovery, &mut wire, stop, processes, status, &tx, &mixer,
     );
@@ -392,8 +404,8 @@ fn receive(
     let mut buffer = [0; MAX_PACKET + 1];
     let mut reply_budget = 8;
     let mut refill = Instant::now();
+    let mut last_audio = None;
     while !stop.load(Ordering::Acquire) {
-        processes.check()?;
         if mixer.is_finished() {
             return Err("Audio output stopped.".into());
         }
@@ -438,6 +450,7 @@ fn receive(
                         continue;
                     }
                     peer.seen = Instant::now();
+                    last_audio = Some(Instant::now());
                     let frame = Frame {
                         stream: packet.stream,
                         sequence: u64::from_be_bytes(packet.payload[16..24].try_into().unwrap()),
@@ -452,6 +465,10 @@ fn receive(
         }
         peers.retain(|_, peer| peer.seen.elapsed() < TIMEOUT);
         status.lock().unwrap().peers = peers.len();
+        if last_audio.is_some_and(|seen: Instant| seen.elapsed() >= OUTPUT_IDLE) {
+            processes.stop_playback();
+            last_audio = None;
+        }
     }
     Ok(())
 }
@@ -499,12 +516,55 @@ struct Stream {
     seen: Instant,
 }
 
-fn mix(rx: Receiver<Frame>, mut playback: impl Write, stop: &AtomicBool) -> Result<(), String> {
+trait Playback {
+    fn start(&mut self) -> Result<(), String>;
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    fn close(&mut self);
+}
+
+struct ProcessPlayback {
+    processes: Processes,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+impl Playback for ProcessPlayback {
+    fn start(&mut self) -> Result<(), String> {
+        self.stdin = Some(self.processes.playback()?);
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stdin.as_mut().unwrap().write_all(bytes)
+    }
+
+    fn close(&mut self) {
+        self.processes.stop_playback();
+        self.stdin = None;
+    }
+}
+
+fn mix(
+    rx: Receiver<Frame>,
+    mut playback: impl Playback,
+    stop: &AtomicBool,
+    status: &Mutex<Status>,
+) -> Result<(), String> {
     let mut streams: HashMap<[u8; 16], Stream> = HashMap::new();
-    let mut deadline = Instant::now();
+    let mut playing = false;
+    let mut retry_at = Instant::now();
+    let mut retry_delay = OUTPUT_RETRY_MIN;
+    let mut playing_since = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        for _ in 0..32 {
-            let Ok(frame) = rx.try_recv() else {
+        for _ in 0..MIX_QUEUE {
+            let frame = if streams.is_empty() {
+                match rx.recv_timeout(TICK) {
+                    Ok(frame) => frame,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                }
+            } else if let Ok(frame) = rx.try_recv() {
+                frame
+            } else {
                 break;
             };
             if !streams.contains_key(&frame.stream) {
@@ -525,7 +585,31 @@ fn mix(rx: Receiver<Frame>, mut playback: impl Write, stop: &AtomicBool) -> Resu
             stream.jitter.push(frame.sequence, frame.opus);
             stream.seen = Instant::now();
         }
-        streams.retain(|_, stream| stream.seen.elapsed() < TIMEOUT);
+        streams.retain(|_, stream| stream.seen.elapsed() < OUTPUT_IDLE);
+        if streams.is_empty() {
+            if playing {
+                playback.close();
+                playing = false;
+            }
+            status.lock().unwrap().output_waiting = false;
+            retry_delay = OUTPUT_RETRY_MIN;
+            retry_at = Instant::now();
+            continue;
+        }
+        if !playing {
+            if Instant::now() < retry_at {
+                thread::sleep(TICK);
+                continue;
+            }
+            if playback.start().is_err() {
+                status.lock().unwrap().output_waiting = true;
+                retry_at = Instant::now() + retry_delay;
+                retry_delay = (retry_delay * 2).min(OUTPUT_RETRY_MAX);
+                continue;
+            }
+            playing = true;
+            playing_since = Instant::now();
+        }
         let mut mixed = [0i32; PCM_SAMPLES];
         for stream in streams.values_mut() {
             let packet = stream.jitter.pop();
@@ -547,17 +631,23 @@ fn mix(rx: Receiver<Frame>, mut playback: impl Write, stop: &AtomicBool) -> Resu
                 &(sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes(),
             );
         }
-        playback
-            .write_all(&bytes)
-            .map_err(|e| format!("Playback stopped: {e}"))?;
-        deadline += TICK;
-        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-            thread::sleep(wait);
+        if playback.write(&bytes).is_err() {
+            playback.close();
+            playing = false;
+            status.lock().unwrap().output_waiting = true;
+            retry_at = Instant::now() + retry_delay;
+            retry_delay = (retry_delay * 2).min(OUTPUT_RETRY_MAX);
+            for stream in streams.values_mut() {
+                stream.jitter = Jitter::default();
+            }
         } else {
-            // Never catch up by replaying an unbounded backlog after output stalls.
-            deadline = Instant::now();
+            status.lock().unwrap().output_waiting = false;
+            if playing_since.elapsed() >= OUTPUT_RETRY_MAX {
+                retry_delay = OUTPUT_RETRY_MIN;
+            }
         }
     }
+    playback.close();
     Ok(())
 }
 
@@ -629,18 +719,19 @@ mod tests {
             frames: usize,
             stop: &'a AtomicBool,
         }
-        impl Write for Output<'_> {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        impl Playback for &mut Output<'_> {
+            fn start(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
                 self.bytes.extend_from_slice(bytes);
                 self.frames += 1;
                 if self.frames == 5 {
                     self.stop.store(true, Ordering::Release);
                 }
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
+            fn close(&mut self) {}
         }
         let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
         let mut encoded = [0; 1000];
@@ -673,7 +764,7 @@ mod tests {
                 frames: 0,
                 stop: &stop,
             };
-            mix(rx, &mut output, &stop).unwrap();
+            mix(rx, &mut output, &stop, &Mutex::new(Status::default())).unwrap();
             output
                 .bytes
                 .as_chunks::<2>()
@@ -688,6 +779,75 @@ mod tests {
         for (one, two) in single.iter().zip(doubled) {
             assert_eq!(two, one.saturating_add(*one));
         }
+    }
+
+    #[test]
+    fn mixer_retries_output_and_closes_it_when_frames_stop() {
+        use std::sync::atomic::AtomicUsize;
+        #[derive(Default)]
+        struct Counts {
+            starts: AtomicUsize,
+            writes: AtomicUsize,
+            closes: AtomicUsize,
+        }
+        struct Output(Arc<Counts>);
+        impl Playback for Output {
+            fn start(&mut self) -> Result<(), String> {
+                if self.0.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("unavailable".into());
+                }
+                Ok(())
+            }
+            fn write(&mut self, _: &[u8]) -> std::io::Result<()> {
+                self.0.writes.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(TICK);
+                Ok(())
+            }
+            fn close(&mut self) {
+                self.0.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let counts = Arc::new(Counts::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (tx, rx) = mpsc::sync_channel(MIX_QUEUE);
+        let worker_counts = counts.clone();
+        let worker_stop = stop.clone();
+        let worker_status = status.clone();
+        let worker = thread::spawn(move || {
+            mix(rx, Output(worker_counts), &worker_stop, &worker_status).unwrap()
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
+        let mut encoded = [0; 1000];
+        let size = encoder.encode(&[0; PCM_SAMPLES], &mut encoded).unwrap();
+        let sending = Arc::new(AtomicBool::new(true));
+        let sender_sending = sending.clone();
+        let sender = thread::spawn(move || {
+            let mut sequence = 0;
+            while sender_sending.load(Ordering::Acquire) {
+                let _ = tx.try_send(Frame {
+                    stream: [1; 16],
+                    sequence,
+                    opus: encoded[..size].to_vec(),
+                });
+                sequence += 1;
+                thread::sleep(TICK);
+            }
+            // Keep the channel open while testing idle playback shutdown.
+            thread::sleep(OUTPUT_IDLE * 2);
+        });
+        wait_until(|| status.lock().unwrap().output_waiting);
+        wait_until(|| {
+            counts.writes.load(Ordering::SeqCst) > 0 && !status.lock().unwrap().output_waiting
+        });
+        assert!(counts.starts.load(Ordering::SeqCst) >= 2);
+        sending.store(false, Ordering::Release);
+        wait_until(|| counts.closes.load(Ordering::SeqCst) > 0);
+        stop.store(true, Ordering::Release);
+        sender.join().unwrap();
+        worker.join().unwrap();
     }
 
     #[test]
