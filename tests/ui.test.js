@@ -17,6 +17,7 @@ async function ui(initialStatus) {
   }
   const calls = [];
   let state = initialStatus;
+  let poll;
   runInNewContext(source, {
     window: { __TAURI__: {
       core: { async invoke(command, args) {
@@ -33,10 +34,10 @@ async function ui(initialStatus) {
       getElementById: (id) => elements.get(id),
       addEventListener() {},
     },
-    setInterval() {},
+    setInterval(callback) { poll = callback; },
   });
   await new Promise(setImmediate);
-  return { elements, calls };
+  return { elements, calls, setStatus(value) { state = value; }, poll };
 }
 
 test("OFF is available even with an empty pairing key", async () => {
@@ -47,6 +48,17 @@ test("OFF is available even with an empty pairing key", async () => {
   await elements.get("settings").listeners.submit({ preventDefault() {} });
   assert.equal(calls.filter((call) => call.command === "stop").length, 1);
   assert.equal(elements.get("key").disabled, false);
+});
+
+test("Host shows and clears non-fatal output recovery status", async () => {
+  const { elements, setStatus, poll } = await ui({
+    active: true, role: "host", peers: 1, output_waiting: true,
+  });
+  assert.match(elements.get("status").textContent, /Waiting for audio output/);
+  setStatus({ active: true, role: "host", peers: 1, output_waiting: false });
+  poll();
+  await new Promise(setImmediate);
+  assert.doesNotMatch(elements.get("status").textContent, /Waiting for audio output/);
 });
 
 test("failed cleanup offers OFF recovery rather than another ON", async () => {

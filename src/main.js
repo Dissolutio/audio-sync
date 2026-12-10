@@ -22,7 +22,7 @@ async function refresh() {
     document.querySelector("#status").textContent = state.recovery_required
       ? "Recovery required — reconnect an output, then turn OFF"
       : state.active
-        ? `ON — ${state.role} · ${state.peers} connected peer(s)`
+        ? `ON — ${state.role} · ${state.peers} connected peer(s)${state.output_waiting ? " · Waiting for audio output…" : ""}`
         : "OFF — normal desktop audio";
     if (state.error) error.textContent = state.error;
   } catch (failure) {
