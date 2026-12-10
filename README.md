@@ -1,2 +1,120 @@
-# audio-sync
-Sync audio from devices, connect bluetooth headphones to 1 device
+# Audio Sync
+
+A Tauri v2 tray application that mixes audio from up to four Linux laptops into
+one Host's output. Bluetooth headphones stay paired **only to the Host**.
+Senders capture desktop audio natively; no browser capture or Bluetooth handoff
+is involved.
+
+## Platform and prerequisites
+
+Currently supports **Linux with PulseAudio or PipeWire's `pipewire-pulse` service**.
+Windows, macOS, Android capture, and WAN transport are not implemented.
+Both laptops need `pactl`, `parec`, and `paplay` (`pulseaudio-utils` on Debian/Ubuntu),
+and Opus (`libopus0`). A tray implementation is required for background controls;
+GNOME may need the AppIndicator extension. The window also provides ON/OFF.
+
+Development requires Node.js/npm, Rust, and the
+[Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux).
+For Ubuntu 24.04:
+
+```sh
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev librsvg2-dev patchelf libopus-dev pulseaudio-utils
+npm install --package-lock=false
+npm run tauri dev
+```
+
+Run these commands from the repository root. `npm run tauri build` creates native
+packages. AppImages still require the audio utilities and a running audio server.
+The application starts OFF and does not request microphone access.
+
+## Use
+
+1. On the Host, pair your headphones and select them as the system output **before
+   turning ON**. Select **Host**, generate a pairing key, and turn ON.
+2. Securely copy the key to each Sender on the same LAN. Select **Sender**, enter
+   that key, and turn ON. Use one Host per pairing key.
+3. Sender audio moves to an app-owned virtual sink; its monitor is encoded as Opus
+   and sent to the discovered Host. Existing streams on the Sender's default output
+   and newly started default-output streams are routed automatically. Applications
+   pinned to other outputs must be moved in system audio settings.
+4. The Host mixes remote streams into its selected output alongside local audio.
+   Use system/app volume controls to balance sources. Remote sound is never captured
+   on the Host, avoiding a feedback loop.
+5. **OFF** kills audio subprocesses, joins workers, closes audio/discovery sockets,
+   moves Sender streams back, restores its original default output, and unloads its
+   virtual sink. No audio/network workers or sockets remain while OFF. It does not
+   disconnect your headphones. A default output manually changed during streaming
+   is not overwritten.
+
+Closing the window hides it to the tray; it does **not** mean OFF. The tray's toggle
+reuses the last successful configuration for this run; on first use it opens setup.
+**Quit** restores routing before exiting. Pairing keys are held only in memory,
+never saved to configuration, logs, or browser storage.
+
+If the output disappears, reconnect it and use **OFF / restore audio**. Failures
+are shown in the window, and incomplete cleanup remains retryable. If the app or
+audio server crashes, the next launch reconciles its private recovery journal
+under `$XDG_RUNTIME_DIR/audio-sync/` before starting a new session. An abrupt kill
+can leave Sender routing changed until that restart; a machine reboot clears
+runtime state. Do not delete the journal while recovery is pending.
+
+### Spotify Connect
+
+Run the Spotify desktop client on the **Host** and select that laptop from
+**Spotify → Devices / Connect** on Android. Spotify plays locally on the Host
+and is mixed with incoming laptop audio by its audio server. Android is only a
+remote controller: nothing tries to capture Spotify on the phone or bypass
+Android capture policy. Spotify login, Connect availability, and any subscription
+requirements belong to the Spotify client, not this application.
+
+## Transport, latency, and security
+
+- IPv4 multicast discovery uses `239.255.73.21:45873/UDP`, TTL 1. Audio and replies
+  use dynamically assigned unicast UDP ports. Allow these only on your trusted LAN;
+  guest Wi-Fi isolation, multicast filtering, VPNs, or firewalls can block discovery.
+  The system chooses the multicast interface. If multicast is blocked, enter the
+  Host's current LAN IPv4 address in the optional Sender field; discovery queries
+  then go directly to that address instead. No IP addresses are hardcoded.
+- Discovery runs only while ON. A Sender routes audio only after an authenticated
+  Host answers its fresh discovery challenge. Missing acknowledgements for three
+  seconds stop capture and restore normal Sender audio.
+- A generated 256-bit shared key protects discovery and audio with
+  XChaCha20-Poly1305. Random per-session IDs and monotonic counters provide unique
+  nonces; audio is bound to the current Host session, with a replay window per
+  Sender. Keys authorize every member of that group: share only with trusted
+  devices, use a fresh key to revoke one, and do not use short passwords or PINs.
+- Packets are capped below 1400 bytes. The mixer caps peers at four and bounds
+  ingress and per-stream jitter queues. Frames are 10 ms, 48 kHz stereo Opus at
+  128 kbit/s. A two-frame startup buffer, loss concealment, and bounded dropping/
+  rebuffering handle jitter and clock drift. Mixing saturates rather than wrapping
+  on overload; reduce source volumes if it clips.
+- The target is roughly **30–50 ms LAN latency**, not a guarantee. OS buffering,
+  Wi-Fi, and especially Bluetooth output add latency. Cross-device/sample-accurate
+  synchronization and acoustic echo cancellation are not implemented. Hardware
+  latency and PipeWire compatibility need testing on your actual devices.
+
+## Validation
+
+```sh
+npm run check
+npm test
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo check --manifest-path src-tauri/Cargo.toml
+```
+
+Core tests do not require a display or audio server (but need the Opus build
+dependency). Hardware-dependent tests are ignored by default. In a **disposable
+PulseAudio session**, select a test output and run:
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --no-default-features \
+  -- --ignored --test-threads=1
+```
+
+These tests change audio routing temporarily, exercise authenticated discovery
+over loopback and real Opus capture/playback, and verify OFF and disconnection
+recovery. Do not run them over an active Audio Sync session. Cross-machine multicast,
+PipeWire, and physical/Bluetooth latency need separate hardware validation.
