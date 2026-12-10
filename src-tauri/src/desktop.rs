@@ -88,7 +88,8 @@ pub fn run() {
                         tauri::async_runtime::spawn_blocking(move || {
                             let state = handle.state::<Mutex<AppState>>();
                             let mut state = state.lock().unwrap();
-                            let result = if state.controller.status().active {
+                            let status = state.controller.status();
+                            let result = if status.active || status.recovery_required {
                                 state.controller.stop()
                             } else if let Some(config) = state.last_config.clone() {
                                 state.controller.start(config)

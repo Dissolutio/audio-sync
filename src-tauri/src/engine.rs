@@ -623,6 +623,74 @@ mod tests {
     }
 
     #[test]
+    fn mixer_sums_independent_streams_without_sample_overflow() {
+        struct Output<'a> {
+            bytes: Vec<u8>,
+            frames: usize,
+            stop: &'a AtomicBool,
+        }
+        impl Write for Output<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                self.frames += 1;
+                if self.frames == 5 {
+                    self.stop.store(true, Ordering::Release);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
+        let mut encoded = [0; 1000];
+        let mut packets = Vec::new();
+        for frame in 0..3 {
+            let pcm: Vec<i16> = (0..PCM_SAMPLES)
+                .map(|i| {
+                    let phase = ((frame * FRAME_SAMPLES + i / 2) as f32) * 0.06545;
+                    (phase.sin() * 25_000.0) as i16
+                })
+                .collect();
+            let size = encoder.encode(&pcm, &mut encoded).unwrap();
+            packets.push(encoded[..size].to_vec());
+        }
+        let render = |peers: u8| {
+            let stop = AtomicBool::new(false);
+            let (tx, rx) = mpsc::sync_channel(32);
+            for peer in 0..peers {
+                for (sequence, opus) in packets.iter().enumerate() {
+                    tx.send(Frame {
+                        stream: [peer; 16],
+                        sequence: sequence as u64,
+                        opus: opus.clone(),
+                    })
+                    .unwrap();
+                }
+            }
+            let mut output = Output {
+                bytes: Vec::new(),
+                frames: 0,
+                stop: &stop,
+            };
+            mix(rx, &mut output, &stop).unwrap();
+            output
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|sample| i16::from_le_bytes(*sample))
+                .collect::<Vec<_>>()
+        };
+        let single = render(1);
+        let doubled = render(2);
+        assert!(single.iter().any(|sample| sample.unsigned_abs() > 1000));
+        for (one, two) in single.iter().zip(doubled) {
+            assert_eq!(two, one.saturating_add(*one));
+        }
+    }
+
+    #[test]
     fn off_has_no_session_and_invalid_key_does_not_activate() {
         let path = std::env::temp_dir().join(format!(
             "audio-sync-test-{:?}",
