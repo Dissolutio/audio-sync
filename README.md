@@ -30,17 +30,19 @@ The application starts OFF and does not request microphone access.
 
 ## Use
 
-1. On the Host, pair your headphones and select them as the system output **before
-   turning ON**. Select **Host**, generate a pairing key, and turn ON.
+1. On the Host, select **Host**, generate a pairing key, and turn ON. Pair your
+   headphones and select them as the system output when ready.
 2. Securely copy the key to each Sender on the same LAN. Select **Sender**, enter
    that key, and turn ON. Use one Host per pairing key.
 3. Sender audio moves to an app-owned virtual sink; its monitor is encoded as Opus
    and sent to the discovered Host. Existing streams on the Sender's default output
    and newly started default-output streams are routed automatically. Applications
    pinned to other outputs must be moved in system audio settings.
-4. The Host mixes remote streams into its selected output alongside local audio.
+4. The Host mixes remote streams into the current default output alongside local audio.
    Use system/app volume controls to balance sources. Remote sound is never captured
-   on the Host, avoiding a feedback loop.
+   on the Host, avoiding a feedback loop. The Host retries playback if the output
+   disappears, without disconnecting Senders; the audio server/session manager must
+   move existing streams when the default output changes.
 5. **OFF** kills audio subprocesses, joins workers, closes audio/discovery sockets,
    moves Sender streams back, restores its original default output, and unloads its
    virtual sink. No audio/network workers or sockets remain while OFF. It does not
@@ -52,8 +54,8 @@ reuses the last successful configuration for this run; on first use it opens set
 **Quit** restores routing before exiting. Pairing keys are held only in memory,
 never saved to configuration, logs, or browser storage.
 
-If the output disappears, reconnect it and use **OFF / restore audio**. Failures
-are shown in the window, and incomplete cleanup remains retryable. If the app or
+If Sender routing cannot be restored, reconnect an output and use **OFF / restore
+audio**. Failures are shown in the window, and incomplete cleanup remains retryable. If the app or
 audio server crashes, the next launch reconciles its private recovery journal
 under `$XDG_RUNTIME_DIR/audio-sync/` before starting a new session. An abrupt kill
 can leave Sender routing changed until that restart; a machine reboot clears
@@ -89,6 +91,14 @@ requirements belong to the Spotify client, not this application.
   128 kbit/s. A two-frame startup buffer, loss concealment, and bounded dropping/
   rebuffering handle jitter and clock drift. Mixing saturates rather than wrapping
   on overload; reduce source volumes if it clips.
+- Host playback is paced by the output, not a system-clock timer. Its Linux pipe is
+  limited to 4096 bytes (about 21.3 ms at 48 kHz stereo s16), and `paplay` requests
+  10 ms server latency and processing intervals. One additional 10 ms frame can be
+  in the mixer while a write blocks. The encoded ingress queue is limited to 12
+  frames total, and each peer's jitter queue to three frames; overflow drops frames.
+  These limits exclude audio-server/device buffers, including Bluetooth buffering,
+  which are controlled by the system. The player is removed after 250 ms without
+  received frames, allowing the sink to idle.
 - The target is roughly **30–50 ms LAN latency**, not a guarantee. OS buffering,
   Wi-Fi, and especially Bluetooth output add latency. Cross-device/sample-accurate
   synchronization and acoustic echo cancellation are not implemented. Hardware

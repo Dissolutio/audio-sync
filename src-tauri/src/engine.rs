@@ -944,6 +944,144 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable PulseAudio server and LAN multicast"]
+    fn host_recovers_after_output_is_removed_and_readded() {
+        use std::process::{Command, Stdio};
+        fn pactl(args: &[&str]) -> String {
+            let output = Command::new("pactl").args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+        fn playback_on(sink: &str) -> bool {
+            let sinks: Vec<serde_json::Value> =
+                serde_json::from_str(&pactl(&["--format=json", "list", "sinks"])).unwrap();
+            let Some(index) = sinks
+                .iter()
+                .find(|item| item["name"] == sink)
+                .map(|item| &item["index"])
+            else {
+                return false;
+            };
+            let inputs: Vec<serde_json::Value> =
+                serde_json::from_str(&pactl(&["--format=json", "list", "sink-inputs"])).unwrap();
+            inputs.iter().any(|item| {
+                item["sink"] == *index && item["properties"]["application.name"] == "AudioSync"
+            })
+        }
+        let original = audio::default_sink().unwrap();
+        let name = "audio_sync_reconnect_test";
+        let load = || {
+            pactl(&[
+                "load-module",
+                "module-null-sink",
+                &format!("sink_name={name}"),
+                "rate=48000",
+            ])
+        };
+        let mut module = load();
+        pactl(&["set-default-sink", name]);
+        let journal = audio::journal_path()
+            .unwrap()
+            .with_file_name("test-reconnect.json");
+        let mut controller = Controller::new(journal).unwrap();
+        let key = protocol::new_key().unwrap();
+        controller
+            .start(Config {
+                role: Role::Host,
+                key: key.clone(),
+                host: None,
+            })
+            .unwrap();
+        thread::sleep(OUTPUT_IDLE * 2);
+        assert!(
+            !playback_on(name),
+            "idle Host must not create a playback stream"
+        );
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut remote = Wire::new(&key).unwrap();
+        socket
+            .send_to(
+                &remote.seal(Kind::Discover, &[]).unwrap(),
+                (Ipv4Addr::LOCALHOST, protocol::PORT),
+            )
+            .unwrap();
+        let mut buffer = [0; MAX_PACKET];
+        let (size, host) = socket.recv_from(&mut buffer).unwrap();
+        let host_id = remote.open(&buffer[..size]).unwrap().stream;
+        let sending = Arc::new(AtomicBool::new(true));
+        let sender_sending = sending.clone();
+        let sender = thread::spawn(move || {
+            let mut encoder =
+                Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
+            let mut encoded = [0; 1000];
+            let mut sequence = 0u64;
+            while sender_sending.load(Ordering::Acquire) {
+                let size = encoder.encode(&[4000; PCM_SAMPLES], &mut encoded).unwrap();
+                let mut payload = host_id.to_vec();
+                payload.extend_from_slice(&sequence.to_be_bytes());
+                payload.extend_from_slice(&encoded[..size]);
+                socket
+                    .send_to(&remote.seal(Kind::Audio, &payload).unwrap(), host)
+                    .unwrap();
+                sequence += 1;
+                thread::sleep(TICK);
+            }
+        });
+        wait_until(|| controller.status().peers == 1 && playback_on(name));
+        pactl(&["unload-module", &module]);
+        controller
+            .session
+            .as_ref()
+            .unwrap()
+            .processes
+            .stop_playback();
+        wait_until(|| controller.status().output_waiting);
+        assert!(controller.status().active);
+        assert_eq!(controller.status().peers, 1);
+        module = load();
+        pactl(&["set-default-sink", name]);
+        wait_until(|| !controller.status().output_waiting && playback_on(name));
+        let mut recorder = Command::new("parec")
+            .args([
+                "--raw",
+                "--format=s16le",
+                "--rate=48000",
+                "--channels=2",
+                "--latency-msec=10",
+                &format!("--device={name}.monitor"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut samples = [0; PCM_SAMPLES * 20];
+        recorder
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut samples)
+            .unwrap();
+        recorder.kill().unwrap();
+        recorder.wait().unwrap();
+        assert!(
+            samples.iter().any(|byte| *byte != 0),
+            "playback should resume with audio"
+        );
+        sending.store(false, Ordering::Release);
+        sender.join().unwrap();
+        wait_until(|| !playback_on(name));
+        assert!(controller.status().active);
+        controller.stop().unwrap();
+        pactl(&["set-default-sink", &original]);
+        pactl(&["unload-module", &module]);
+    }
+
+    #[test]
     #[ignore = "requires a running PulseAudio server and LAN multicast"]
     fn sender_captures_opus_and_recovers_automatically_when_host_disappears() {
         let original = audio::default_sink().unwrap();
