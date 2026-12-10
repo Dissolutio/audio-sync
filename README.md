@@ -26,7 +26,8 @@ npm run tauri dev
 
 Run these commands from the repository root. `npm run tauri build` creates native
 packages. AppImages still require the audio utilities and a running audio server.
-The application starts OFF and does not request microphone access.
+A normal launch starts OFF. Login autostart turns ON using saved settings.
+The application does not request microphone access.
 
 ### Pop!_OS 22.04 / Ubuntu 22.04
 
@@ -91,10 +92,23 @@ other outputs are not automatically moved.
    disconnect your headphones. A default output manually changed during streaming
    is not overwritten.
 
-Closing the window hides it to the tray; it does **not** mean OFF. The tray's toggle
-reuses the last successful configuration for this run; on first use it opens setup.
-**Quit** restores routing before exiting. Pairing keys are held only in memory,
-never saved to configuration, logs, or browser storage.
+Closing the window hides it to the tray; it does **not** mean OFF. The tray remains
+available while the window is hidden, and its toggle uses the last configured
+settings. Use **Save settings** to make the role and Host address available after
+restart. Settings and the pairing key are saved on this device whenever you save
+settings or turn ON. **Forget saved key** deletes the stored pairing key. Saved
+settings are local to this device and are not written to browser storage or logs.
+They live in `$XDG_CONFIG_HOME/audio-sync/config.json`, falling back to
+`$HOME/.config/audio-sync/config.json` when `XDG_CONFIG_HOME` is unset or not
+absolute. The app's settings directory has mode `0700` and the file has mode
+`0600`. The pairing key is stored in plaintext, not encrypted: these permissions
+protect it from other local users, but not processes running as your user or root.
+
+Enable **Start on login and turn ON automatically** to launch the app into the tray
+at login and turn ON using its saved role, pairing key, and Host address. Save valid
+settings first; if a valid saved configuration is unavailable, setup opens instead.
+**Quit** restores routing before exiting. A normal launch without login autostart
+starts OFF, and the tray toggle can reuse the saved configuration.
 
 If Sender routing cannot be restored, reconnect an output and use **OFF / restore
 audio**. Failures are shown in the window, and incomplete cleanup remains retryable. If the app or
@@ -122,7 +136,9 @@ requirements belong to the Spotify client, not this application.
   then go directly to that address instead. No IP addresses are hardcoded.
 - Discovery runs only while ON. A Sender routes audio only after an authenticated
   Host answers its fresh discovery challenge. Missing acknowledgements for three
-  seconds stop capture and restore normal Sender audio.
+  seconds stop capture and restore normal Sender audio. While still ON, the Sender
+  keeps searching and automatically reroutes and resumes streaming when an
+  authenticated Host becomes available again. Use OFF to stop searching.
 - A generated 256-bit shared key protects discovery and audio with
   XChaCha20-Poly1305. Random per-session IDs and monotonic counters provide unique
   nonces; audio is bound to the current Host session, with a replay window per

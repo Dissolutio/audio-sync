@@ -22,6 +22,9 @@ use std::{
 const TICK: Duration = Duration::from_millis(10);
 const MAX_PEERS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(3);
+const NETWORK_IDLE_REBIND: Duration = Duration::from_secs(10);
+const INITIAL_DISCOVERY_INTERVAL: Duration = Duration::from_millis(400);
+const MAX_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const OUTPUT_IDLE: Duration = Duration::from_millis(250);
 const OUTPUT_RETRY_MIN: Duration = Duration::from_millis(250);
 const OUTPUT_RETRY_MAX: Duration = Duration::from_secs(2);
@@ -47,9 +50,21 @@ pub struct Status {
     pub active: bool,
     pub recovery_required: bool,
     pub role: Option<Role>,
+    pub network_state: NetworkState,
     pub peers: usize,
     pub error: Option<String>,
     pub output_waiting: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkState {
+    #[default]
+    Idle,
+    Searching,
+    Connected,
+    Reconnecting,
+    Listening,
 }
 
 pub struct Controller {
@@ -94,16 +109,6 @@ impl Controller {
             );
         }
         let wire = Wire::new(&config.key)?;
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
-        socket
-            .set_read_timeout(Some(TICK))
-            .map_err(|e| e.to_string())?;
-        socket.set_multicast_ttl_v4(1).map_err(|e| e.to_string())?;
-        let discovery = if config.role == Role::Host {
-            Some(discovery_socket()?)
-        } else {
-            None
-        };
         let processes = Processes::default();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -113,21 +118,17 @@ impl Controller {
         *status.lock().unwrap() = Status {
             active: true,
             role: Some(config.role),
+            network_state: match config.role {
+                Role::Host => NetworkState::Listening,
+                Role::Sender => NetworkState::Searching,
+            },
             ..Status::default()
         };
         let worker = thread::spawn(move || {
             let result = match config.role {
-                Role::Host => host(
-                    socket,
-                    discovery.unwrap(),
-                    wire,
-                    &thread_stop,
-                    &thread_processes,
-                    &status,
-                ),
+                Role::Host => host(wire, &thread_stop, &thread_processes, &status),
                 Role::Sender => sender(
-                    socket,
-                    wire,
+                    config.key,
                     config.host.unwrap_or(protocol::GROUP),
                     &journal,
                     &thread_stop,
@@ -202,6 +203,13 @@ fn discovery_socket() -> Result<UdpSocket, String> {
     Ok(socket.into())
 }
 
+fn data_socket() -> Result<UdpSocket, String> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
+    socket.set_multicast_ttl_v4(1).map_err(|e| e.to_string())?;
+    socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+    Ok(socket)
+}
+
 fn idle_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -210,23 +218,103 @@ fn idle_error(error: &std::io::Error) -> bool {
 }
 
 fn sender(
-    socket: UdpSocket,
-    mut wire: Wire,
+    key: String,
     discovery_address: Ipv4Addr,
     journal: &std::path::Path,
     stop: &AtomicBool,
     processes: &Processes,
     status: &Mutex<Status>,
 ) -> Result<(), String> {
-    let mut buffer = [0; MAX_PACKET + 1];
-    let deadline = Instant::now() + TIMEOUT;
-    let mut next_query = Instant::now();
-    let (host, host_id, mut last_ack) = loop {
+    while !stop.load(Ordering::Acquire) {
+        if !recover_sender_audio(journal, stop, processes, status) {
+            return Ok(());
+        }
+        {
+            let mut status = status.lock().unwrap();
+            status.network_state = NetworkState::Searching;
+            status.peers = 0;
+        }
+        let result = Wire::new(&key).and_then(|mut wire| {
+            sender_attempt(
+                &mut wire,
+                discovery_address,
+                journal,
+                stop,
+                processes,
+                status,
+            )
+        });
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            return Err("No paired Host found. Turn ON the Host with the same key; check LAN multicast/firewall.".into());
+        if !recover_sender_audio(journal, stop, processes, status) {
+            return Ok(());
+        }
+        if let Err(error) = result {
+            eprintln!("Sender reconnecting after error: {error}");
+        }
+        wait_or_stop(stop, Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+fn recover_sender_audio(
+    journal: &std::path::Path,
+    stop: &AtomicBool,
+    processes: &Processes,
+    status: &Mutex<Status>,
+) -> bool {
+    processes.cleanup();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        match audio::recover(journal) {
+            Ok(()) => {
+                let mut status = status.lock().unwrap();
+                status.recovery_required = false;
+                status.error = None;
+                return true;
+            }
+            Err(error) => {
+                let mut status = status.lock().unwrap();
+                status.recovery_required = true;
+                status.network_state = NetworkState::Searching;
+                status.peers = 0;
+                status.error = Some(error);
+                drop(status);
+                wait_or_stop(stop, Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+fn sender_attempt(
+    wire: &mut Wire,
+    discovery_address: Ipv4Addr,
+    journal: &std::path::Path,
+    stop: &AtomicBool,
+    processes: &Processes,
+    status: &Mutex<Status>,
+) -> Result<(), String> {
+    let socket = loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match data_socket() {
+            Ok(socket) => break socket,
+            Err(error) => {
+                eprintln!("Sender waiting for network socket: {error}");
+                wait_or_stop(stop, Duration::from_secs(1));
+            }
+        }
+    };
+    let mut buffer = [0; MAX_PACKET + 1];
+    let mut next_query = Instant::now();
+    let mut query_interval = INITIAL_DISCOVERY_INTERVAL;
+    let (address, host_id, last_ack) = loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
         }
         if Instant::now() >= next_query {
             socket
@@ -235,7 +323,8 @@ fn sender(
                     (discovery_address, protocol::PORT),
                 )
                 .map_err(|e| e.to_string())?;
-            next_query = Instant::now() + Duration::from_millis(400);
+            next_query = Instant::now() + query_interval;
+            query_interval = discovery_backoff(query_interval);
         }
         match socket.recv_from(&mut buffer) {
             Ok((size, addr)) => {
@@ -246,15 +335,13 @@ fn sender(
                     break (addr, packet.stream, packet.sequence);
                 }
             }
-            Err(e) if idle_error(&e) => {}
+            Err(e) if idle_error(&e) => thread::sleep(TICK),
             Err(e) => return Err(e.to_string()),
         }
     };
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    socket.connect(host).map_err(|e| e.to_string())?;
-    socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     let monitor = audio::route_sender(journal)?;
     let mut capture = processes.capture(&monitor)?;
     let mut encoder =
@@ -262,62 +349,140 @@ fn sender(
     encoder
         .set_bitrate(opus::Bitrate::Bits(128_000))
         .map_err(|e| e.to_string())?;
-    let mut raw = [0; PCM_SAMPLES * 2];
     let mut pcm = [0; PCM_SAMPLES];
     let mut encoded = [0; 1000];
     let mut frame = 0u64;
-    let mut last_seen = Instant::now();
-    status.lock().unwrap().peers = 1;
-    next_query = Instant::now();
-    while !stop.load(Ordering::Acquire) {
-        capture
-            .read_exact(&mut raw)
-            .map_err(|e| format!("Capture stopped: {e}"))?;
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        processes.check()?;
-        for (sample, bytes) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
-            *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
-        }
-        let length = encoder
-            .encode(&pcm, &mut encoded)
-            .map_err(|e| e.to_string())?;
-        let mut payload = host_id.to_vec();
-        payload.extend_from_slice(&frame.to_be_bytes());
-        payload.extend_from_slice(&encoded[..length]);
-        frame = frame.checked_add(1).ok_or("Audio sequence exhausted.")?;
-        socket
-            .send(&wire.seal(Kind::Audio, &payload)?)
-            .map_err(|e| e.to_string())?;
-        if Instant::now() >= next_query {
-            socket
-                .send(&wire.seal(Kind::Discover, &[])?)
-                .map_err(|e| e.to_string())?;
-            next_query = Instant::now() + Duration::from_secs(1);
-        }
-        for _ in 0..8 {
-            match socket.recv(&mut buffer) {
-                Ok(size) => {
-                    if let Some(packet) = wire.open(&buffer[..size])
-                        && packet.kind == Kind::Advertise
-                        && packet.stream == host_id
-                        && packet.payload == wire.id()
-                        && packet.sequence > last_ack
-                    {
-                        last_ack = packet.sequence;
-                        last_seen = Instant::now();
-                    }
-                }
-                Err(e) if idle_error(&e) => break,
-                Err(e) => return Err(e.to_string()),
+    let (capture_tx, capture_rx) = mpsc::sync_channel(1);
+    let capture_reader = thread::spawn(move || {
+        loop {
+            let mut raw = [0; PCM_SAMPLES * 2];
+            if capture.read_exact(&mut raw).is_err() {
+                break;
+            }
+            match capture_tx.try_send(raw) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => break,
             }
         }
-        if last_seen.elapsed() > TIMEOUT {
-            return Err("Host disconnected; desktop routing has been restored.".into());
+    });
+    let mut connection = HostConnection {
+        address,
+        stream: host_id,
+        last_ack,
+        last_seen: Instant::now(),
+    };
+    status.lock().unwrap().peers = 1;
+    status.lock().unwrap().network_state = NetworkState::Connected;
+    next_query = Instant::now() + Duration::from_secs(1);
+    let stream_result = (|| {
+        while !stop.load(Ordering::Acquire) {
+            processes.check()?;
+            let raw = match capture_rx.recv_timeout(TICK) {
+                Ok(raw) => Some(raw),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Capture stopped.".to_owned());
+                }
+            };
+            if Instant::now() >= next_query {
+                socket
+                    .send_to(
+                        &wire.seal(Kind::Discover, &[])?,
+                        (discovery_address, protocol::PORT),
+                    )
+                    .map_err(|e| e.to_string())?;
+                next_query = Instant::now() + Duration::from_secs(1);
+            }
+            for _ in 0..16 {
+                match socket.recv_from(&mut buffer) {
+                    Ok((size, address)) => {
+                        if let Some(packet) = wire.open(&buffer[..size])
+                            && packet.kind == Kind::Advertise
+                            && packet.payload == wire.id()
+                            && connection.update(
+                                address,
+                                packet.stream,
+                                packet.sequence,
+                                Instant::now(),
+                            )
+                        {
+                            status.lock().unwrap().network_state = NetworkState::Connected;
+                        }
+                    }
+                    Err(e) if idle_error(&e) => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            if !connection.is_connected(Instant::now()) {
+                status.lock().unwrap().network_state = NetworkState::Reconnecting;
+                return Ok(());
+            }
+            if let Some(raw) = raw {
+                for (sample, bytes) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
+                }
+                let length = encoder
+                    .encode(&pcm, &mut encoded)
+                    .map_err(|e| e.to_string())?;
+                let mut payload = connection.stream.to_vec();
+                payload.extend_from_slice(&frame.to_be_bytes());
+                payload.extend_from_slice(&encoded[..length]);
+                socket
+                    .send_to(&wire.seal(Kind::Audio, &payload)?, connection.address)
+                    .map_err(|e| e.to_string())?;
+                frame = frame.checked_add(1).ok_or("Audio sequence exhausted.")?;
+            }
         }
+        Ok(())
+    })();
+    processes.cleanup();
+    capture_reader
+        .join()
+        .map_err(|_| "Capture reader panicked.")?;
+    if stop.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        stream_result
     }
-    Ok(())
+}
+
+fn wait_or_stop(stop: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(TICK.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+fn discovery_backoff(interval: Duration) -> Duration {
+    interval.saturating_mul(2).min(MAX_DISCOVERY_INTERVAL)
+}
+
+struct HostConnection {
+    address: SocketAddr,
+    stream: [u8; 16],
+    last_ack: u64,
+    last_seen: Instant,
+}
+
+impl HostConnection {
+    fn update(
+        &mut self,
+        address: SocketAddr,
+        stream: [u8; 16],
+        sequence: u64,
+        now: Instant,
+    ) -> bool {
+        if address != self.address || stream != self.stream || sequence <= self.last_ack {
+            return false;
+        }
+        self.last_ack = sequence;
+        self.last_seen = now;
+        true
+    }
+
+    fn is_connected(&self, now: Instant) -> bool {
+        now.duration_since(self.last_seen) <= TIMEOUT
+    }
 }
 
 struct Peer {
@@ -350,6 +515,23 @@ impl ReplayWindow {
     }
 }
 
+impl Peer {
+    fn accepts(&mut self, address: SocketAddr, sequence: u64, now: Instant) -> bool {
+        if self.address != address {
+            if now.duration_since(self.seen) < TIMEOUT {
+                return false;
+            }
+            self.address = address;
+            self.replay = ReplayWindow::default();
+        }
+        if !self.replay.accept(sequence) {
+            return false;
+        }
+        self.seen = now;
+        true
+    }
+}
+
 struct Frame {
     stream: [u8; 16],
     sequence: u64,
@@ -358,15 +540,57 @@ struct Frame {
 }
 
 fn host(
-    socket: UdpSocket,
-    discovery: UdpSocket,
     mut wire: Wire,
     stop: &Arc<AtomicBool>,
     processes: &Processes,
     status: &Arc<Mutex<Status>>,
 ) -> Result<(), String> {
+    while !stop.load(Ordering::Acquire) {
+        let socket = match data_socket() {
+            Ok(socket) => socket,
+            Err(error) => {
+                processes.cleanup();
+                eprintln!("Host waiting for network socket: {error}");
+                wait_or_stop(stop, Duration::from_secs(1));
+                continue;
+            }
+        };
+        let discovery = match discovery_socket() {
+            Ok(socket) => socket,
+            Err(error) => {
+                drop(socket);
+                processes.cleanup();
+                eprintln!("Host waiting for discovery socket: {error}");
+                wait_or_stop(stop, Duration::from_secs(1));
+                continue;
+            }
+        };
+        let result = host_attempt(socket, discovery, &mut wire, stop, processes, status);
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        processes.cleanup();
+        status.lock().unwrap().peers = 0;
+        if let Err(error) = result {
+            eprintln!("Host restarting after error: {error}");
+        }
+        wait_or_stop(stop, Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+fn host_attempt(
+    socket: UdpSocket,
+    discovery: UdpSocket,
+    wire: &mut Wire,
+    stop: &Arc<AtomicBool>,
+    processes: &Processes,
+    status: &Arc<Mutex<Status>>,
+) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel(MIX_QUEUE);
-    let mixer_stop = stop.clone();
+    // The mixer has its own stop flag so a Host network restart does not end the session.
+    let mixer_stop = Arc::new(AtomicBool::new(false));
+    let thread_mixer_stop = mixer_stop.clone();
     let mixer_processes = processes.clone();
     let mixer_status = status.clone();
     let mixer = thread::spawn(move || {
@@ -376,16 +600,16 @@ fn host(
                 processes: mixer_processes,
                 stdin: None,
             },
-            &mixer_stop,
+            &thread_mixer_stop,
             &mixer_status,
         )
     });
     let result = receive(
-        &socket, &discovery, &mut wire, stop, processes, status, &tx, &mixer,
+        &socket, &discovery, wire, stop, processes, status, &tx, &mixer,
     );
-    stop.store(true, Ordering::Release);
-    processes.stop();
+    mixer_stop.store(true, Ordering::Release);
     drop(tx);
+    processes.cleanup();
     let mix_result = mixer.join().map_err(|_| "Mixer worker panicked.")?;
     result.and(mix_result)
 }
@@ -405,26 +629,33 @@ fn receive(
     let mut buffer = [0; MAX_PACKET + 1];
     let mut reply_budget = 8;
     let mut refill = Instant::now();
+    let mut last_packet = Instant::now();
     let mut last_audio = None;
     let mut output_idle = true;
     while !stop.load(Ordering::Acquire) {
         if mixer.is_finished() {
             return Err("Audio output stopped.".into());
         }
+        peers.retain(|_, peer| peer.seen.elapsed() < TIMEOUT);
         if refill.elapsed() >= Duration::from_secs(1) {
             reply_budget = 8;
             refill = Instant::now();
         }
+        let mut had_input = false;
         for source in [discovery, socket] {
             for _ in 0..16 {
                 let (size, address) = match source.recv_from(&mut buffer) {
-                    Ok(packet) => packet,
+                    Ok(packet) => {
+                        had_input = true;
+                        packet
+                    }
                     Err(e) if idle_error(&e) => break,
                     Err(e) => return Err(e.to_string()),
                 };
                 let Some(packet) = wire.open(&buffer[..size]) else {
                     continue;
                 };
+                last_packet = Instant::now();
                 if packet.kind == Kind::Discover && packet.payload.is_empty() && reply_budget > 0 {
                     reply_budget -= 1;
                     socket
@@ -448,10 +679,9 @@ fn receive(
                         );
                     }
                     let peer = peers.get_mut(&packet.stream).unwrap();
-                    if peer.address != address || !peer.replay.accept(packet.sequence) {
+                    if !peer.accepts(address, packet.sequence, Instant::now()) {
                         continue;
                     }
-                    peer.seen = Instant::now();
                     last_audio = Some(Instant::now());
                     output_idle = false;
                     let frame = Frame {
@@ -467,7 +697,6 @@ fn receive(
                 }
             }
         }
-        peers.retain(|_, peer| peer.seen.elapsed() < TIMEOUT);
         status.lock().unwrap().peers = peers.len();
         if last_audio.is_some_and(|seen: Instant| seen.elapsed() >= OUTPUT_IDLE) {
             last_audio = None;
@@ -475,6 +704,12 @@ fn receive(
         }
         if output_idle {
             processes.stop_playback();
+        }
+        if last_packet.elapsed() >= NETWORK_IDLE_REBIND {
+            return Ok(());
+        }
+        if !had_input {
+            thread::sleep(TICK);
         }
     }
     Ok(())
@@ -683,6 +918,70 @@ mod tests {
         assert!(!window.accept(1));
         assert!(window.accept(101));
         assert!(!window.accept(100));
+    }
+
+    #[test]
+    fn stale_peer_can_rebind_but_live_peer_cannot_change_address() {
+        let now = Instant::now();
+        let first = SocketAddr::from((Ipv4Addr::LOCALHOST, 1000));
+        let rebound = SocketAddr::from((Ipv4Addr::LOCALHOST, 2000));
+        let mut peer = Peer {
+            address: first,
+            replay: ReplayWindow::default(),
+            seen: now,
+        };
+        assert!(peer.accepts(first, 100, now));
+        assert!(!peer.accepts(rebound, 101, now + Duration::from_secs(1)));
+        let reconnected = now + TIMEOUT + Duration::from_millis(1);
+        assert!(peer.accepts(rebound, 1, reconnected));
+        assert_eq!(peer.address, rebound);
+        assert_eq!(peer.replay.highest, 1);
+    }
+
+    #[test]
+    fn host_connection_accepts_restarted_host_and_expires_without_acks() {
+        let now = Instant::now();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 1000));
+        let mut connection = HostConnection {
+            address,
+            stream: [1; 16],
+            last_ack: 10,
+            last_seen: now,
+        };
+        assert!(!connection.update(address, [1; 16], 10, now + Duration::from_secs(1)));
+        assert!(connection.is_connected(now + Duration::from_secs(2)));
+        assert!(!connection.is_connected(now + TIMEOUT + Duration::from_millis(1)));
+        assert!(!connection.update(address, [2; 16], 1, now + TIMEOUT));
+        let fresh = HostConnection {
+            address,
+            stream: [2; 16],
+            last_ack: 1,
+            last_seen: now + TIMEOUT,
+        };
+        assert_eq!(fresh.stream, [2; 16]);
+        assert!(fresh.is_connected(now + TIMEOUT));
+    }
+
+    #[test]
+    fn network_state_is_serialized_for_desktop_status() {
+        assert_eq!(
+            serde_json::to_string(&NetworkState::Reconnecting).unwrap(),
+            "\"reconnecting\""
+        );
+    }
+
+    #[test]
+    fn discovery_backoff_doubles_and_stays_bounded() {
+        let next = discovery_backoff(INITIAL_DISCOVERY_INTERVAL);
+        assert_eq!(next, Duration::from_millis(800));
+        assert_eq!(
+            discovery_backoff(Duration::from_secs(4)),
+            MAX_DISCOVERY_INTERVAL
+        );
+        assert_eq!(
+            discovery_backoff(MAX_DISCOVERY_INTERVAL),
+            MAX_DISCOVERY_INTERVAL
+        );
     }
 
     #[test]
@@ -971,6 +1270,36 @@ mod tests {
         controller.stop().unwrap();
     }
 
+    #[test]
+    fn start_defers_audio_and_socket_validation_to_worker() {
+        let path = std::env::temp_dir().join(format!(
+            "audio-sync-test-{:?}",
+            protocol::random_id().unwrap()
+        ));
+        let mut controller = Controller::new(path).unwrap();
+        controller
+            .start(Config {
+                role: Role::Sender,
+                key: protocol::new_key().unwrap(),
+                host: Some(Ipv4Addr::LOCALHOST),
+            })
+            .unwrap();
+        assert_eq!(controller.status().network_state, NetworkState::Searching);
+        assert!(controller.status().active);
+        controller.stop().unwrap();
+        assert_eq!(controller.status().network_state, NetworkState::Idle);
+
+        controller
+            .start(Config {
+                role: Role::Host,
+                key: protocol::new_key().unwrap(),
+                host: None,
+            })
+            .unwrap();
+        assert_eq!(controller.status().network_state, NetworkState::Listening);
+        controller.stop().unwrap();
+    }
+
     fn wait_until(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
@@ -999,19 +1328,31 @@ mod tests {
             })
             .unwrap();
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut remote = Wire::new(&key).unwrap();
         socket
-            .send_to(
-                &remote.seal(Kind::Discover, &[]).unwrap(),
-                (Ipv4Addr::LOCALHOST, protocol::PORT),
-            )
+            .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let mut buffer = [0; MAX_PACKET];
-        let (size, host) = socket.recv_from(&mut buffer).unwrap();
-        let advertisement = remote.open(&buffer[..size]).unwrap();
+        let mut advertisement = None;
+        let mut host = None;
+        wait_until(|| {
+            socket
+                .send_to(
+                    &remote.seal(Kind::Discover, &[]).unwrap(),
+                    (Ipv4Addr::LOCALHOST, protocol::PORT),
+                )
+                .unwrap();
+            if let Ok((size, address)) = socket.recv_from(&mut buffer)
+                && let Some(packet) = remote.open(&buffer[..size])
+                && packet.kind == Kind::Advertise
+            {
+                advertisement = Some(packet);
+                host = Some(address);
+            }
+            advertisement.is_some()
+        });
+        let advertisement = advertisement.unwrap();
+        let host = host.unwrap();
         assert_eq!(advertisement.payload, remote.id());
         let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
         let mut encoded = [0; 1000];
@@ -1030,6 +1371,15 @@ mod tests {
         }
         wait_until(|| controller.status().peers == 2);
         assert_eq!(audio::default_sink().unwrap(), original);
+        thread::sleep(TIMEOUT + Duration::from_millis(100));
+        let reconnect = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let mut payload = advertisement.stream.to_vec();
+        payload.extend_from_slice(&10u64.to_be_bytes());
+        payload.extend_from_slice(&encoded[..size]);
+        reconnect
+            .send_to(&remote.seal(Kind::Audio, &payload).unwrap(), host)
+            .unwrap();
+        wait_until(|| controller.status().peers == 1);
         controller.stop().unwrap();
         assert!(controller.session.is_none());
         assert!(!controller.status().active);
@@ -1181,7 +1531,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a running PulseAudio server and LAN multicast"]
-    fn sender_captures_opus_and_recovers_automatically_when_host_disappears() {
+    fn sender_reconnects_and_recovers_automatically_when_host_disappears() {
         let original = audio::default_sink().unwrap();
         let journal = audio::journal_path()
             .unwrap()
@@ -1201,6 +1551,7 @@ mod tests {
             .unwrap();
         let mut buffer = [0; MAX_PACKET];
         let mut source = None;
+        let mut sender_id = None;
         wait_until(|| {
             if let Ok((size, address)) = discovery.recv_from(&mut buffer)
                 && let Some(packet) = host_wire.open(&buffer[..size])
@@ -1213,9 +1564,11 @@ mod tests {
                     )
                     .unwrap();
                 source = Some(address);
+                sender_id = Some(packet.stream);
             }
             source.is_some()
         });
+        let first_sender_id = sender_id.unwrap();
         let mut decoder = Decoder::new(48_000, Channels::Stereo).unwrap();
         let mut count = 0;
         while count < 5 {
@@ -1237,13 +1590,55 @@ mod tests {
             audio::default_sink().is_err(),
             "Sender should be routed to its virtual sink"
         );
-        // Keep the UDP port open but stop acknowledgements: exercise actual heartbeat expiry.
-        wait_until(|| !controller.status().active);
-        assert!(controller.status().error.is_some());
-        assert!(!controller.status().recovery_required);
+        // Stop acknowledgements, then verify capture routing is restored while searching.
+        wait_until(|| {
+            controller.status().network_state == NetworkState::Searching && !journal.exists()
+        });
         assert_eq!(audio::default_sink().unwrap(), original);
-        assert!(!journal.exists());
+        let mut reconnected = false;
+        let mut reconnected_challenge = false;
+        wait_until(|| {
+            if let Ok((size, address)) = discovery.recv_from(&mut buffer)
+                && let Some(packet) = host_wire.open(&buffer[..size])
+                && packet.kind == Kind::Discover
+                && packet.stream != first_sender_id
+            {
+                reconnected_challenge = true;
+                reply
+                    .send_to(
+                        &host_wire.seal(Kind::Advertise, &first_sender_id).unwrap(),
+                        address,
+                    )
+                    .unwrap();
+                reply
+                    .send_to(
+                        &host_wire.seal(Kind::Advertise, &packet.stream).unwrap(),
+                        address,
+                    )
+                    .unwrap();
+                source = Some(address);
+            }
+            if let Ok((size, _)) = reply.recv_from(&mut buffer)
+                && let Some(packet) = host_wire.open(&buffer[..size])
+                && packet.kind == Kind::Audio
+            {
+                assert_eq!(&packet.payload[..16], &host_wire.id());
+                assert_eq!(
+                    decoder
+                        .decode(&packet.payload[24..], &mut [0; PCM_SAMPLES], false)
+                        .unwrap(),
+                    FRAME_SAMPLES
+                );
+                reconnected = true;
+            }
+            reconnected_challenge
+                && reconnected
+                && controller.status().network_state == NetworkState::Connected
+        });
+        assert!(journal.exists());
         controller.stop().unwrap();
+        assert!(!journal.exists());
+        assert_eq!(audio::default_sink().unwrap(), original);
     }
 
     #[test]

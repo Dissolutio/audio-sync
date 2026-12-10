@@ -24,10 +24,21 @@
         <button id="generate" type="button">Generate new key</button>
         <button id="reveal" type="button">Show key</button>
         <small id="key-help">Generate on the Host, then securely copy the same key to each Sender.
-          Keys stay in memory and are forgotten when you quit.</small>
+          The key is saved on this device when you save settings or turn ON.</small>
         <label for="host">Host IPv4 address (Sender only, optional)</label>
         <input id="host" type="text" placeholder="Leave empty for automatic LAN discovery"
           autocomplete="off" spellcheck="false" />
+        <button id="save-settings" type="button">Save settings</button>
+        <button id="forget-key" type="button">Forget saved key</button>
+        <small id="settings-help">Settings and the pairing key are saved on this device when you save them
+          or turn ON. Use Forget saved key to remove the stored key.</small>
+        <label class="option" for="autostart">
+          <input id="autostart" type="checkbox" />
+          Start on login and turn ON automatically
+        </label>
+        <small>Starts in the tray and turns ON using the last saved settings.
+          Save a valid pairing key first; otherwise setup opens at login.</small>
+        <p id="settings-feedback" role="status" aria-live="polite"></p>
         <button id="toggle" type="submit">Turn ON</button>
       </form>
       <p id="status" role="status" aria-live="polite">OFF — normal desktop audio</p>
