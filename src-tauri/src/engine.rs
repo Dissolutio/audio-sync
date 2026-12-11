@@ -189,18 +189,28 @@ impl Drop for Controller {
     }
 }
 
-fn discovery_socket() -> Result<UdpSocket, String> {
+/// Binds the Host's discovery port. Joining the multicast group is best effort: when it
+/// fails (for example "No such device" on a laptop with no route for the group), the
+/// socket still answers Senders configured with this Host's IP address, and the
+/// returned warning explains why automatic discovery is unavailable.
+fn discovery_socket() -> Result<(UdpSocket, Option<String>), String> {
     let socket =
         Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     socket.set_reuse_address(true).map_err(|e| e.to_string())?;
     socket
         .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, protocol::PORT)).into())
-        .map_err(|e| e.to_string())?;
-    socket
+        .map_err(|e| format!("Cannot listen on UDP port {}: {e}", protocol::PORT))?;
+    let warning = socket
         .join_multicast_v4(&protocol::GROUP, &Ipv4Addr::UNSPECIFIED)
-        .map_err(|e| e.to_string())?;
+        .err()
+        .map(|e| {
+            format!(
+                "Automatic discovery is unavailable on this laptop ({e}). \
+                 Enter this Host's IPv4 address on each Sender."
+            )
+        });
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-    Ok(socket.into())
+    Ok((socket.into(), warning))
 }
 
 fn data_socket() -> Result<UdpSocket, String> {
@@ -208,6 +218,12 @@ fn data_socket() -> Result<UdpSocket, String> {
     socket.set_multicast_ttl_v4(1).map_err(|e| e.to_string())?;
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     Ok(socket)
+}
+
+/// Shows a background problem in the window and tray, not only on stderr.
+fn report(status: &Mutex<Status>, error: String) {
+    eprintln!("{error}");
+    status.lock().unwrap().error = Some(error);
 }
 
 fn idle_error(error: &std::io::Error) -> bool {
@@ -251,7 +267,7 @@ fn sender(
             return Ok(());
         }
         if let Err(error) = result {
-            eprintln!("Sender reconnecting after error: {error}");
+            report(status, format!("Sender reconnecting after error: {error}"));
         }
         wait_or_stop(stop, Duration::from_secs(1));
     }
@@ -272,8 +288,10 @@ fn recover_sender_audio(
         match audio::recover(journal) {
             Ok(()) => {
                 let mut status = status.lock().unwrap();
+                if status.recovery_required {
+                    status.error = None;
+                }
                 status.recovery_required = false;
-                status.error = None;
                 return true;
             }
             Err(error) => {
@@ -304,7 +322,10 @@ fn sender_attempt(
         match data_socket() {
             Ok(socket) => break socket,
             Err(error) => {
-                eprintln!("Sender waiting for network socket: {error}");
+                report(
+                    status,
+                    format!("Sender waiting for network socket: {error}"),
+                );
                 wait_or_stop(stop, Duration::from_secs(1));
             }
         }
@@ -371,8 +392,12 @@ fn sender_attempt(
         last_ack,
         last_seen: Instant::now(),
     };
-    status.lock().unwrap().peers = 1;
-    status.lock().unwrap().network_state = NetworkState::Connected;
+    {
+        let mut status = status.lock().unwrap();
+        status.peers = 1;
+        status.network_state = NetworkState::Connected;
+        status.error = None;
+    }
     next_query = Instant::now() + Duration::from_secs(1);
     let stream_result = (|| {
         while !stop.load(Ordering::Acquire) {
@@ -550,17 +575,26 @@ fn host(
             Ok(socket) => socket,
             Err(error) => {
                 processes.cleanup();
-                eprintln!("Host waiting for network socket: {error}");
+                report(status, format!("Host waiting for network socket: {error}"));
                 wait_or_stop(stop, Duration::from_secs(1));
                 continue;
             }
         };
         let discovery = match discovery_socket() {
-            Ok(socket) => socket,
+            Ok((discovery, warning)) => {
+                if let Some(warning) = &warning {
+                    eprintln!("{warning}");
+                }
+                status.lock().unwrap().error = warning;
+                discovery
+            }
             Err(error) => {
                 drop(socket);
                 processes.cleanup();
-                eprintln!("Host waiting for discovery socket: {error}");
+                report(
+                    status,
+                    format!("Host waiting for discovery socket: {error}"),
+                );
                 wait_or_stop(stop, Duration::from_secs(1));
                 continue;
             }
@@ -572,7 +606,7 @@ fn host(
         processes.cleanup();
         status.lock().unwrap().peers = 0;
         if let Err(error) = result {
-            eprintln!("Host restarting after error: {error}");
+            report(status, format!("Host restarting after error: {error}"));
         }
         wait_or_stop(stop, Duration::from_secs(1));
     }
@@ -1546,7 +1580,7 @@ mod tests {
             .with_file_name("test-sender.json");
         let mut controller = Controller::new(journal.clone()).unwrap();
         let key = protocol::new_key().unwrap();
-        let discovery = discovery_socket().unwrap();
+        let (discovery, _) = discovery_socket().unwrap();
         let reply = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         reply.set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut host_wire = Wire::new(&key).unwrap();
