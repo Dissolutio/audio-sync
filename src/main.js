@@ -25,6 +25,17 @@ function currentConfig() {
   };
 }
 
+// Live audio health, e.g. " · buffer 80 ms · 0.4% lost". Loss is over the last few
+// seconds: concealed/skipped audio on the Host, capture drops on the Sender.
+function audioQuality(state) {
+  let text = "";
+  if (Number.isFinite(state.audio_buffer_ms)) text += ` · buffer ${state.audio_buffer_ms} ms`;
+  if (Number.isFinite(state.audio_loss_percent)) {
+    text += ` · ${state.audio_loss_percent.toFixed(state.audio_loss_percent < 10 ? 1 : 0)}% lost`;
+  }
+  return text;
+}
+
 async function refresh() {
   try {
     const state = await invoke("status");
@@ -42,7 +53,7 @@ async function refresh() {
     document.querySelector("#status").textContent = state.recovery_required
       ? "Recovery required — reconnect an output, then turn OFF"
       : state.active
-        ? `ON — ${state.role}${state.network_state ? ` · ${state.network_state}` : ""} · ${state.peers} connected peer(s)${state.output_waiting ? " · Waiting for audio output…" : ""}`
+        ? `ON — ${state.role}${state.network_state ? ` · ${state.network_state}` : ""} · ${state.peers} connected peer(s)${state.output_waiting ? " · Waiting for audio output…" : ""}${audioQuality(state)}`
         : "OFF — normal desktop audio";
     statusError = state.error || "";
     error.textContent = commandError || statusError;

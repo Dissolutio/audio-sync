@@ -168,10 +168,23 @@ requirements belong to the Spotify client, not this application.
 
 ### Latency expectations
 
-Expect roughly **30–50 ms** for the LAN path, plus approximately **150–250 ms**
-for Bose QuietComfort Earbuds over Bluetooth A2DP. Actual latency varies. The
-Bluetooth delay also applies to the Host's own audio; the Sender adds the LAN
-delay on top, so video played on the Sender may have a slight lip-sync offset.
+The Host favours continuous audio over the lowest latency. Each Sender stream has an
+adaptive jitter buffer that starts at 60 ms, grows after any underrun, and trims
+surplus delay when the network is calm, within 40–300 ms. Expect roughly
+**30–60 ms** of buffering on a wired or quiet network and **100–180 ms** on busy or
+power-saving Wi-Fi, plus approximately **150–250 ms** for Bose QuietComfort Earbuds
+over Bluetooth A2DP. The Bluetooth delay also applies to the Host's own audio; the
+Sender adds the network delay on top, so video played on the Sender may have a
+lip-sync offset.
+
+While ON, the status line shows the current buffer and the share of audio lost over
+the last few seconds (for example `buffer 80 ms · 0.2% lost`). On the Host, loss is
+audio concealed or skipped; on the Sender, captured audio dropped before encoding.
+Sustained loss above about 1% on the Host usually points to Wi-Fi power saving or
+congestion. Wi-Fi power saving delivers packets in bursts about every 100 ms, which
+forces a deeper buffer. To check it on a Host using Wi-Fi, run
+`iw dev <interface> get power_save` (the interface name is in `ip route`). It can be
+turned off until the next reboot with `sudo iw dev <interface> set power_save off`.
 
 ## Validation
 

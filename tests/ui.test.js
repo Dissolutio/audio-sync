@@ -86,6 +86,15 @@ test("Host shows and clears non-fatal output recovery status", async () => {
   assert.doesNotMatch(elements.get("status").textContent, /Waiting for audio output/);
 });
 
+test("ON status shows live audio buffer and loss, and omits them when unknown", async () => {
+  const { elements, refresh } = await ui({
+    active: true, role: "host", peers: 1, audio_buffer_ms: 80, audio_loss_percent: 0.42,
+  });
+  assert.match(elements.get("status").textContent, /buffer 80 ms · 0\.4% lost/);
+  await refresh({ active: true, role: "host", peers: 0, audio_buffer_ms: null, audio_loss_percent: null });
+  assert.doesNotMatch(elements.get("status").textContent, /buffer|lost/);
+});
+
 test("failed cleanup offers OFF recovery rather than another ON", async () => {
   const { elements, calls } = await ui({
     active: false, recovery_required: true, error: "Reconnect output",
