@@ -69,7 +69,9 @@ multicast restrictions and the direct-address fallback.
 Use the laptop paired with the earbuds as the permanent **Host** and the other
 laptop as the **Sender**. While streaming, the Sender's normally routed audio
 is redirected to the Host, so its speakers are silent; applications pinned to
-other outputs are not automatically moved.
+other outputs are not automatically moved. The Sender rides out Host network drops
+of up to about 15 seconds; if the Host really goes away, the Sender's speakers
+come back after about 15 seconds.
 
 ## Use
 
@@ -137,7 +139,7 @@ requirements belong to the Spotify client, not this application.
   Host's current LAN IPv4 address in the optional Sender field; discovery queries
   then go directly to that address instead. No IP addresses are hardcoded.
 - Discovery runs only while ON. A Sender routes audio only after an authenticated
-  Host answers its fresh discovery challenge. Missing acknowledgements for three
+  Host answers its fresh discovery challenge. Missing acknowledgements for 15
   seconds stop capture and restore normal Sender audio. While still ON, the Sender
   keeps searching and automatically reroutes and resumes streaming when an
   authenticated Host becomes available again. Use OFF to stop searching.
