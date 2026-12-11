@@ -22,6 +22,7 @@ use std::{
 const TICK: Duration = Duration::from_millis(10);
 const MAX_PEERS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(3);
+const HOST_LOSS_GRACE: Duration = Duration::from_secs(15);
 const NETWORK_IDLE_REBIND: Duration = Duration::from_secs(10);
 const INITIAL_DISCOVERY_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
@@ -249,6 +250,24 @@ fn idle_error(error: &std::io::Error) -> bool {
     )
 }
 
+fn streaming_send_result(result: std::io::Result<usize>) -> Result<(), String> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+            ) || error.raw_os_error() == Some(105) =>
+        {
+            // Linux ENOBUFS indicates temporary send-buffer pressure.
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn sender(
     key: String,
     discovery_address: Ipv4Addr,
@@ -436,12 +455,9 @@ fn sender_attempt(
                 }
             };
             if Instant::now() >= next_query {
-                socket
-                    .send_to(
-                        &wire.seal(Kind::Discover, &[])?,
-                        (discovery_address, protocol::PORT),
-                    )
-                    .map_err(|e| e.to_string())?;
+                streaming_send_result(
+                    socket.send_to(&wire.seal(Kind::Discover, &[])?, connection.address),
+                )?;
                 next_query = Instant::now() + Duration::from_secs(1);
             }
             for _ in 0..16 {
@@ -464,10 +480,10 @@ fn sender_attempt(
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            if !connection.is_connected(Instant::now()) {
-                status.lock().unwrap().network_state = NetworkState::Reconnecting;
-                return Ok(());
-            }
+            match connection.network_state(Instant::now()) {
+                Some(state) => status.lock().unwrap().network_state = state,
+                None => return Ok(()),
+            };
             if Instant::now() >= quality_at {
                 let totals = (
                     captured.load(Ordering::Relaxed),
@@ -488,9 +504,9 @@ fn sender_attempt(
                 let mut payload = connection.stream.to_vec();
                 payload.extend_from_slice(&frame.to_be_bytes());
                 payload.extend_from_slice(&encoded[..length]);
-                socket
-                    .send_to(&wire.seal(Kind::Audio, &payload)?, connection.address)
-                    .map_err(|e| e.to_string())?;
+                streaming_send_result(
+                    socket.send_to(&wire.seal(Kind::Audio, &payload)?, connection.address),
+                )?;
                 frame = frame.checked_add(1).ok_or("Audio sequence exhausted.")?;
             }
         }
@@ -533,16 +549,24 @@ impl HostConnection {
         sequence: u64,
         now: Instant,
     ) -> bool {
-        if address != self.address || stream != self.stream || sequence <= self.last_ack {
+        if address != self.address || (stream == self.stream && sequence <= self.last_ack) {
             return false;
         }
+        self.stream = stream;
         self.last_ack = sequence;
         self.last_seen = now;
         true
     }
 
-    fn is_connected(&self, now: Instant) -> bool {
-        now.duration_since(self.last_seen) <= TIMEOUT
+    fn network_state(&self, now: Instant) -> Option<NetworkState> {
+        let elapsed = now.duration_since(self.last_seen);
+        if elapsed <= TIMEOUT {
+            Some(NetworkState::Connected)
+        } else if elapsed <= HOST_LOSS_GRACE {
+            Some(NetworkState::Reconnecting)
+        } else {
+            None
+        }
     }
 }
 
@@ -1177,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn host_connection_accepts_restarted_host_and_expires_without_acks() {
+    fn host_connection_reconnects_until_grace_expires() {
         let now = Instant::now();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 1000));
         let mut connection = HostConnection {
@@ -1187,17 +1211,69 @@ mod tests {
             last_seen: now,
         };
         assert!(!connection.update(address, [1; 16], 10, now + Duration::from_secs(1)));
-        assert!(connection.is_connected(now + Duration::from_secs(2)));
-        assert!(!connection.is_connected(now + TIMEOUT + Duration::from_millis(1)));
-        assert!(!connection.update(address, [2; 16], 1, now + TIMEOUT));
-        let fresh = HostConnection {
+        assert_eq!(
+            connection.network_state(now + TIMEOUT),
+            Some(NetworkState::Connected)
+        );
+        assert_eq!(
+            connection.network_state(now + TIMEOUT + Duration::from_millis(1)),
+            Some(NetworkState::Reconnecting)
+        );
+        assert_eq!(
+            connection.network_state(now + HOST_LOSS_GRACE),
+            Some(NetworkState::Reconnecting)
+        );
+        assert_eq!(
+            connection.network_state(now + HOST_LOSS_GRACE + Duration::from_millis(1)),
+            None
+        );
+        let ack = now + Duration::from_secs(10);
+        assert!(connection.update(address, [1; 16], 11, ack));
+        assert_eq!(connection.network_state(ack), Some(NetworkState::Connected));
+        assert_eq!(
+            connection.network_state(ack + HOST_LOSS_GRACE),
+            Some(NetworkState::Reconnecting)
+        );
+    }
+
+    #[test]
+    fn host_connection_adopts_restart_only_from_same_address() {
+        let now = Instant::now();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 1000));
+        let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 2000));
+        let mut connection = HostConnection {
             address,
-            stream: [2; 16],
-            last_ack: 1,
-            last_seen: now + TIMEOUT,
+            stream: [1; 16],
+            last_ack: 10,
+            last_seen: now,
         };
-        assert_eq!(fresh.stream, [2; 16]);
-        assert!(fresh.is_connected(now + TIMEOUT));
+        assert!(!connection.update(other, [2; 16], 1, now + TIMEOUT));
+        assert_eq!(connection.stream, [1; 16]);
+        assert_eq!(connection.last_ack, 10);
+        assert_eq!(connection.last_seen, now);
+        assert!(connection.update(address, [2; 16], 1, now + TIMEOUT));
+        assert_eq!(connection.stream, [2; 16]);
+        assert_eq!(connection.last_ack, 1);
+        assert_eq!(connection.last_seen, now + TIMEOUT);
+        assert!(!connection.update(address, [2; 16], 1, now + TIMEOUT));
+        assert_eq!(
+            connection.network_state(now + TIMEOUT),
+            Some(NetworkState::Connected)
+        );
+    }
+
+    #[test]
+    fn streaming_send_skips_transient_network_errors_only() {
+        for errno in [11, 101, 105, 113] {
+            assert!(streaming_send_result(Err(std::io::Error::from_raw_os_error(errno))).is_ok());
+        }
+        assert!(streaming_send_result(Ok(10)).is_ok());
+        assert!(
+            streaming_send_result(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1832,7 +1908,11 @@ mod tests {
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        wait_until_for(Duration::from_secs(5), &mut condition);
+    }
+
+    fn wait_until_for(duration: Duration, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + duration;
         while !condition() {
             assert!(
                 Instant::now() < deadline,
@@ -2126,7 +2206,7 @@ mod tests {
             "Sender should be routed to its virtual sink"
         );
         // Stop acknowledgements, then verify capture routing is restored while searching.
-        wait_until(|| {
+        wait_until_for(HOST_LOSS_GRACE + Duration::from_secs(5), || {
             controller.status().network_state == NetworkState::Searching && !journal.exists()
         });
         assert_eq!(audio::default_sink().unwrap(), original);
