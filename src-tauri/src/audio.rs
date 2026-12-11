@@ -224,7 +224,7 @@ impl Processes {
                 "--format=s16le",
                 "--rate=48000",
                 "--channels=2",
-                "--latency-msec=10",
+                "--latency-msec=30",
                 "--process-time-msec=10",
                 "--client-name=AudioSync",
             ])

@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -28,7 +28,13 @@ const MAX_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const OUTPUT_IDLE: Duration = Duration::from_millis(250);
 const OUTPUT_RETRY_MIN: Duration = Duration::from_millis(250);
 const OUTPUT_RETRY_MAX: Duration = Duration::from_secs(2);
-const MIX_QUEUE: usize = MAX_PEERS * 3;
+// Room for every Sender's full jitter budget, so a briefly blocked output never makes
+// the receive thread discard audio.
+const MIX_QUEUE: usize = MAX_PEERS * 32;
+// Captured 10 ms frames queued between parec and the encoder. PipeWire delivers capture
+// in 20-40 ms (or larger, on battery) chunks; a one-frame queue dropped most of each.
+const CAPTURE_QUEUE: usize = 32;
+const QUALITY_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -54,6 +60,11 @@ pub struct Status {
     pub peers: usize,
     pub error: Option<String>,
     pub output_waiting: bool,
+    /// Host: audio currently buffered for the slowest Sender, in milliseconds.
+    pub audio_buffer_ms: Option<u32>,
+    /// Percentage of audio lost over the last few seconds: concealed or skipped on the
+    /// Host, dropped before encoding on the Sender.
+    pub audio_loss_percent: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
@@ -220,6 +231,11 @@ fn data_socket() -> Result<UdpSocket, String> {
     Ok(socket)
 }
 
+/// Lost share of `total` frames as a percentage, or `None` when nothing was played.
+fn loss_percent(total: u64, lost: u64) -> Option<f32> {
+    (total > 0).then(|| (lost as f64 * 100.0 / total as f64) as f32)
+}
+
 /// Shows a background problem in the window and tray, not only on stderr.
 fn report(status: &Mutex<Status>, error: String) {
     eprintln!("{error}");
@@ -249,6 +265,7 @@ fn sender(
             let mut status = status.lock().unwrap();
             status.network_state = NetworkState::Searching;
             status.peers = 0;
+            status.audio_loss_percent = None;
         }
         let result = Wire::new(&key).and_then(|mut wire| {
             sender_attempt(
@@ -373,19 +390,28 @@ fn sender_attempt(
     let mut pcm = [0; PCM_SAMPLES];
     let mut encoded = [0; 1000];
     let mut frame = 0u64;
-    let (capture_tx, capture_rx) = mpsc::sync_channel(1);
+    let (capture_tx, capture_rx) = mpsc::sync_channel(CAPTURE_QUEUE);
+    let captured = Arc::new(AtomicU64::new(0));
+    let capture_dropped = Arc::new(AtomicU64::new(0));
+    let (reader_captured, reader_dropped) = (captured.clone(), capture_dropped.clone());
     let capture_reader = thread::spawn(move || {
         loop {
             let mut raw = [0; PCM_SAMPLES * 2];
             if capture.read_exact(&mut raw).is_err() {
                 break;
             }
+            reader_captured.fetch_add(1, Ordering::Relaxed);
             match capture_tx.try_send(raw) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    reader_dropped.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(TrySendError::Disconnected(_)) => break,
             }
         }
     });
+    let mut quality_at = Instant::now() + QUALITY_WINDOW;
+    let mut quality_base = (0, 0);
     let mut connection = HostConnection {
         address,
         stream: host_id,
@@ -441,6 +467,16 @@ fn sender_attempt(
             if !connection.is_connected(Instant::now()) {
                 status.lock().unwrap().network_state = NetworkState::Reconnecting;
                 return Ok(());
+            }
+            if Instant::now() >= quality_at {
+                let totals = (
+                    captured.load(Ordering::Relaxed),
+                    capture_dropped.load(Ordering::Relaxed),
+                );
+                status.lock().unwrap().audio_loss_percent =
+                    loss_percent(totals.0 - quality_base.0, totals.1 - quality_base.1);
+                quality_base = totals;
+                quality_at = Instant::now() + QUALITY_WINDOW;
             }
             if let Some(raw) = raw {
                 for (sample, bytes) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
@@ -753,38 +789,175 @@ fn receive(
     Ok(())
 }
 
-#[derive(Default)]
+// Jitter buffer sizing, in 10 ms frames. Wi-Fi delivers packets unevenly (and, with
+// power saving, in bursts about every 100 ms) and PipeWire consumes output in chunks,
+// so the buffer must absorb far more than a couple of frames of variation.
+const JITTER_START_FRAMES: usize = 6; // depth to (re)start playback at: 60 ms
+const JITTER_MIN_FRAMES: usize = 4; // smallest start depth it adapts down to: 40 ms
+const JITTER_MAX_FRAMES: usize = 30; // hard latency bound: 300 ms
+const JITTER_GROW_FRAMES: usize = 2; // start depth added after each underrun
+const JITTER_SPARE_FRAMES: usize = 2; // headroom kept above a window's lowest depth
+const JITTER_WINDOW_POPS: u32 = 500; // low-water measurement window: 5 s
+const JITTER_SHRINK_AFTER_POPS: u32 = 6000; // shrink start depth after 60 s without underrun
+const JITTER_TRIM_EVERY_POPS: u32 = 4; // skip at most one frame per 40 ms when trimming
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct JitterStats {
+    played: u64,
+    concealed: u64,
+    late: u64,
+    dropped: u64,
+    /// Silent frames while rebuffering after an underrun (not the initial fill).
+    rebuffering: u64,
+}
+
+impl JitterStats {
+    fn add(&mut self, other: Self) {
+        self.played += other.played;
+        self.concealed += other.concealed;
+        self.late += other.late;
+        self.dropped += other.dropped;
+        self.rebuffering += other.rebuffering;
+    }
+
+    /// Audible gaps (concealed, skipped or silent while rebuffering) as a share of output.
+    fn loss_percent(&self) -> Option<f32> {
+        let lost = self.concealed + self.dropped + self.rebuffering;
+        loss_percent(self.played + lost, lost)
+    }
+}
+
+/// Adaptive jitter buffer for one Sender stream.
+///
+/// Playback (re)starts once `target` frames are buffered. A frame missing while later
+/// frames are buffered is a loss and is concealed by Opus. Running out of frames is an
+/// underrun: it conceals, then rebuffers with a larger `target`. Over each window the
+/// lowest buffered depth is measured, and surplus above a small spare margin is trimmed
+/// gradually, which removes excess latency and absorbs Sender/Host clock drift.
 struct Jitter {
     frames: BTreeMap<u64, Vec<u8>>,
     next: Option<u64>,
-    missing: usize,
+    target: usize,
+    low_water: usize,
+    window: u32,
+    trim: usize,
+    stable: u32,
+    stats: JitterStats,
+}
+
+impl Default for Jitter {
+    fn default() -> Self {
+        Self {
+            frames: BTreeMap::new(),
+            next: None,
+            target: JITTER_START_FRAMES,
+            low_water: usize::MAX,
+            window: 0,
+            trim: 0,
+            stable: 0,
+            stats: JitterStats::default(),
+        }
+    }
 }
 
 impl Jitter {
+    /// Buffered audio in frames, counting gaps from the next frame to play.
+    fn depth(&self) -> usize {
+        let Some((&last, _)) = self.frames.last_key_value() else {
+            return 0;
+        };
+        match self.next {
+            Some(next) if last >= next => (last - next + 1) as usize,
+            Some(_) => 0,
+            None => {
+                (last
+                    - self
+                        .frames
+                        .first_key_value()
+                        .map_or(last, |(first, _)| *first)
+                    + 1) as usize
+            }
+        }
+    }
+
     fn push(&mut self, sequence: u64, bytes: Vec<u8>) {
         if self.next.is_some_and(|next| sequence < next) {
+            self.stats.late += 1;
             return;
         }
         self.frames.entry(sequence).or_insert(bytes);
-        while self.frames.len() > 3 {
-            self.frames.pop_first();
-            self.next = self.frames.first_key_value().map(|(seq, _)| *seq);
+        if self.depth() > JITTER_MAX_FRAMES {
+            // Far too much buffered (a long stall or a burst after one): jump ahead and
+            // keep only the newest `target` frames instead of letting latency grow.
+            let last = *self.frames.last_key_value().unwrap().0;
+            let keep_from = last + 1 - self.target as u64;
+            while let Some((&first, _)) = self.frames.first_key_value() {
+                if first >= keep_from {
+                    break;
+                }
+                self.frames.pop_first();
+                self.stats.dropped += 1;
+            }
+            if self.next.is_some() {
+                self.next = Some(keep_from);
+            }
         }
     }
 
     fn pop(&mut self) -> Option<Vec<u8>> {
-        let next = match self.next {
+        let mut next = match self.next {
             Some(next) => next,
-            None if self.frames.len() >= 2 => *self.frames.first_key_value()?.0,
-            None => return None,
+            None => {
+                if self.depth() < self.target {
+                    if self.stats.played > 0 {
+                        self.stats.rebuffering += 1;
+                    }
+                    return None; // Still buffering: silence, not concealment.
+                }
+                let first = *self.frames.first_key_value()?.0;
+                self.low_water = usize::MAX;
+                self.window = 0;
+                self.trim = 0;
+                first
+            }
         };
-        self.next = next.checked_add(1);
+        self.window += 1;
+        if self.trim > 0
+            && self.window.is_multiple_of(JITTER_TRIM_EVERY_POPS)
+            && self.depth() > JITTER_SPARE_FRAMES
+        {
+            if self.frames.remove(&next).is_some() {
+                self.stats.dropped += 1;
+            }
+            next += 1;
+            self.trim -= 1;
+        }
+        self.next = Some(next);
+        self.low_water = self.low_water.min(self.depth());
+        if self.window >= JITTER_WINDOW_POPS {
+            // Halve the surplus each window: quick enough to shed a spike's latency in
+            // under a minute, slow enough to remember the network's recent worst case.
+            self.trim = self.low_water.saturating_sub(JITTER_SPARE_FRAMES) / 2;
+            self.low_water = usize::MAX;
+            self.window = 0;
+        }
         let frame = self.frames.remove(&next);
-        self.missing = if frame.is_some() { 0 } else { self.missing + 1 };
-        if self.missing >= 3 {
-            // Rebuffer after an underrun instead of rejecting every subsequent late packet.
-            self.next = None;
-            self.missing = 0;
+        self.next = Some(next + 1);
+        if frame.is_some() {
+            self.stats.played += 1;
+            self.stable += 1;
+            if self.stable >= JITTER_SHRINK_AFTER_POPS {
+                self.target = (self.target - 1).max(JITTER_MIN_FRAMES);
+                self.stable = 0;
+            }
+        } else {
+            self.stats.concealed += 1;
+            if self.frames.is_empty() {
+                // Underrun: the network delivered later than the buffer allowed for.
+                self.target = (self.target + JITTER_GROW_FRAMES).min(JITTER_MAX_FRAMES);
+                self.next = None;
+                self.stable = 0;
+            }
         }
         frame
     }
@@ -834,7 +1007,23 @@ fn mix(
     let mut retry_at = Instant::now();
     let mut retry_delay = OUTPUT_RETRY_MIN;
     let mut playing_since = Instant::now();
+    let mut quality = JitterStats::default();
+    let mut quality_at = Instant::now() + QUALITY_WINDOW;
     while !stop.load(Ordering::Acquire) {
+        if Instant::now() >= quality_at {
+            for stream in streams.values_mut() {
+                quality.add(std::mem::take(&mut stream.jitter.stats));
+            }
+            let mut status = status.lock().unwrap();
+            status.audio_loss_percent = quality.loss_percent();
+            status.audio_buffer_ms = streams
+                .values()
+                .map(|stream| stream.jitter.depth() as u32 * 10)
+                .max();
+            drop(status);
+            quality = JitterStats::default();
+            quality_at = Instant::now() + QUALITY_WINDOW;
+        }
         for _ in 0..MIX_QUEUE {
             let frame = if streams.is_empty() {
                 match rx.recv_timeout(TICK) {
@@ -877,8 +1066,19 @@ fn mix(
             // on a slow-starting output must not expire a live stream.
             stream.seen = Instant::now();
         }
-        streams.retain(|_, stream| stream.seen.elapsed() < OUTPUT_IDLE);
+        streams.retain(|_, stream| {
+            let live = stream.seen.elapsed() < OUTPUT_IDLE;
+            if !live {
+                quality.add(stream.jitter.stats);
+            }
+            live
+        });
         if streams.is_empty() {
+            {
+                let mut status = status.lock().unwrap();
+                status.audio_buffer_ms = None;
+                status.audio_loss_percent = None;
+            }
             if playing {
                 playback.close();
                 playing = false;
@@ -1023,36 +1223,328 @@ mod tests {
     }
 
     #[test]
-    fn jitter_reorders_conceals_loss_and_bounds_latency() {
+    fn jitter_buffers_reorders_and_conceals_loss() {
         let mut jitter = Jitter::default();
-        jitter.push(1, vec![1]);
-        assert!(jitter.pop().is_none());
-        jitter.push(0, vec![0]);
-        assert_eq!(jitter.pop(), Some(vec![0]));
-        assert_eq!(jitter.pop(), Some(vec![1]));
-        assert!(jitter.pop().is_none());
-        jitter.push(1, vec![99]); // Late packet cannot be replayed.
-        assert!(jitter.frames.is_empty());
-        for i in 3..100 {
-            jitter.push(i, vec![i as u8]);
+        // Out of order arrival; playback waits for the start depth.
+        for sequence in [1, 0, 3, 2, 4] {
+            jitter.push(sequence, vec![sequence as u8]);
+            assert!(
+                jitter.pop().is_none(),
+                "must not start before {JITTER_START_FRAMES} frames"
+            );
         }
-        assert!(jitter.frames.len() <= 3);
-        assert_eq!(jitter.pop(), Some(vec![97]));
+        jitter.push(5, vec![5]);
+        jitter.push(7, vec![7]); // 6 is lost
+        for expected in 0..6 {
+            assert_eq!(jitter.pop(), Some(vec![expected]));
+        }
+        assert_eq!(jitter.pop(), None, "lost frame is concealed");
+        assert_eq!(
+            jitter.pop(),
+            Some(vec![7]),
+            "a single loss does not rebuffer"
+        );
+        jitter.push(6, vec![99]); // Arrives after its slot: never replayed.
+        assert_eq!(
+            jitter.stats,
+            JitterStats {
+                played: 7,
+                concealed: 1,
+                late: 1,
+                ..JitterStats::default()
+            }
+        );
     }
 
     #[test]
-    fn jitter_recovers_when_sender_clock_falls_behind() {
+    fn jitter_underrun_rebuffers_deeper_and_keeps_late_audio() {
         let mut jitter = Jitter::default();
-        jitter.push(0, vec![0]);
-        jitter.push(1, vec![1]);
-        jitter.pop();
-        jitter.pop();
-        for _ in 0..3 {
-            assert!(jitter.pop().is_none());
+        for sequence in 0..JITTER_START_FRAMES as u64 {
+            jitter.push(sequence, vec![sequence as u8]);
         }
-        jitter.push(2, vec![2]);
-        jitter.push(3, vec![3]);
-        assert_eq!(jitter.pop(), Some(vec![2]));
+        for _ in 0..JITTER_START_FRAMES {
+            assert!(jitter.pop().is_some());
+        }
+        assert!(jitter.pop().is_none(), "ran dry: underrun");
+        assert_eq!(jitter.target, JITTER_START_FRAMES + JITTER_GROW_FRAMES);
+        // The late frames arrive after all: they are played, not discarded.
+        let resume = JITTER_START_FRAMES as u64;
+        for sequence in resume..resume + jitter.target as u64 {
+            assert!(jitter.pop().is_none(), "rebuffering");
+            jitter.push(sequence, vec![sequence as u8]);
+        }
+        assert_eq!(jitter.pop(), Some(vec![resume as u8]));
+        assert_eq!(jitter.stats.late, 0);
+        assert!(jitter.stats.rebuffering > 0);
+    }
+
+    #[test]
+    fn jitter_bounds_latency_after_a_burst() {
+        let mut jitter = Jitter::default();
+        for sequence in 0..200 {
+            jitter.push(sequence, vec![0]);
+        }
+        assert!(jitter.depth() <= JITTER_MAX_FRAMES);
+        assert!(jitter.stats.dropped > 0);
+        // Playback starts from recent audio, not from the start of the burst.
+        assert!(jitter.pop().is_some());
+        assert!(jitter.next.unwrap() > 200 - JITTER_MAX_FRAMES as u64);
+    }
+
+    /// Network and device conditions for a virtual-time jitter buffer simulation.
+    #[derive(Clone, Copy)]
+    struct Conditions {
+        seconds: u64,
+        /// Uniform extra delay per packet, ms.
+        jitter_ms: u64,
+        /// Wi-Fi power save: packets are delivered at the next beacon (ms), 0 = off.
+        beacon_ms: u64,
+        /// A delivery stall of `stall_ms` every `stall_every_ms`, 0 = none.
+        stall_ms: u64,
+        stall_every_ms: u64,
+        /// Packet loss, per mille.
+        loss_per_mille: u64,
+        /// Capture and output are delivered/consumed in chunks of this many frames.
+        capture_chunk: u64,
+        output_chunk: u64,
+        /// Sender clock runs fast by this many ppm.
+        drift_ppm: u64,
+    }
+
+    const WIFI: Conditions = Conditions {
+        seconds: 120,
+        jitter_ms: 30,
+        beacon_ms: 0,
+        stall_ms: 0,
+        stall_every_ms: 0,
+        loss_per_mille: 2,
+        capture_chunk: 2,
+        output_chunk: 2,
+        drift_ppm: 0,
+    };
+
+    struct Outcome {
+        lost_percent: f64,
+        mean_latency_ms: f64,
+        final_latency_ms: f64,
+    }
+
+    /// Runs the Sender -> network -> jitter buffer -> output pipeline in virtual time.
+    fn simulate(conditions: Conditions, jitter: &mut Jitter) -> Outcome {
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move |below: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            if below == 0 { 0 } else { rng % below }
+        };
+        let total_ms = conditions.seconds * 1000;
+        // Arrival time, sequence and capture time (ms) of each frame.
+        let mut arrivals: Vec<(u64, u64, u64)> = Vec::new();
+        let mut sequence = 0u64;
+        loop {
+            let produced = (sequence + 1) * 10 * 1_000_000 / (1_000_000 + conditions.drift_ppm);
+            let chunk = conditions.capture_chunk;
+            let sent = produced.div_ceil(chunk * 10) * chunk * 10;
+            if sent >= total_ms {
+                break;
+            }
+            if random(1000) >= conditions.loss_per_mille {
+                let mut arrival = sent + 2 + random(conditions.jitter_ms + 1);
+                if conditions.stall_every_ms > 0
+                    && arrival % conditions.stall_every_ms < conditions.stall_ms
+                {
+                    arrival += conditions.stall_ms - arrival % conditions.stall_every_ms;
+                }
+                if conditions.beacon_ms > 0 {
+                    arrival = arrival.div_ceil(conditions.beacon_ms) * conditions.beacon_ms;
+                }
+                arrivals.push((arrival, sequence, produced));
+            }
+            sequence += 1;
+        }
+        arrivals.sort();
+        let (mut next_arrival, mut started, mut pops, mut gaps) = (0, false, 0u64, 0u64);
+        let (mut latency_sum, mut latency_count, mut final_latency) = (0u64, 0u64, 0u64);
+        for now in 0..total_ms {
+            while next_arrival < arrivals.len() && arrivals[next_arrival].0 <= now {
+                let (_, sequence, produced) = arrivals[next_arrival];
+                jitter.push(sequence, produced.to_le_bytes().to_vec());
+                next_arrival += 1;
+            }
+            if now % (conditions.output_chunk * 10) != 0 {
+                continue;
+            }
+            for _ in 0..conditions.output_chunk {
+                let frame = jitter.pop();
+                if let Some(frame) = &frame {
+                    started = true;
+                    let produced = u64::from_le_bytes(frame[..8].try_into().unwrap());
+                    final_latency = now.saturating_sub(produced);
+                    if now > 2000 {
+                        latency_sum += final_latency;
+                        latency_count += 1;
+                    }
+                }
+                if started && now > 2000 {
+                    pops += 1;
+                    gaps += u64::from(frame.is_none());
+                }
+            }
+        }
+        Outcome {
+            lost_percent: gaps as f64 * 100.0 / pops.max(1) as f64,
+            mean_latency_ms: latency_sum as f64 / latency_count.max(1) as f64,
+            final_latency_ms: final_latency as f64,
+        }
+    }
+
+    fn report(name: &str, outcome: &Outcome) {
+        eprintln!(
+            "{name:>22}: {:5.2}% lost, mean latency {:5.1} ms, final {:5.1} ms",
+            outcome.lost_percent, outcome.mean_latency_ms, outcome.final_latency_ms
+        );
+    }
+
+    #[test]
+    fn jitter_keeps_wifi_audio_continuous() {
+        let scenarios = [
+            (
+                "wired, steady",
+                Conditions {
+                    jitter_ms: 3,
+                    loss_per_mille: 0,
+                    capture_chunk: 1,
+                    output_chunk: 1,
+                    ..WIFI
+                },
+                0.1,
+                80.0,
+            ),
+            ("wi-fi", WIFI, 1.0, 120.0),
+            (
+                "wi-fi power save",
+                Conditions {
+                    jitter_ms: 10,
+                    beacon_ms: 102,
+                    capture_chunk: 4,
+                    output_chunk: 4,
+                    ..WIFI
+                },
+                1.0,
+                200.0,
+            ),
+            (
+                "wi-fi 150 ms stalls",
+                Conditions {
+                    jitter_ms: 20,
+                    stall_ms: 150,
+                    stall_every_ms: 5000,
+                    ..WIFI
+                },
+                2.0,
+                250.0,
+            ),
+            (
+                "clock drift 200 ppm",
+                Conditions {
+                    jitter_ms: 10,
+                    drift_ppm: 200,
+                    seconds: 600,
+                    ..WIFI
+                },
+                1.0,
+                120.0,
+            ),
+        ];
+        for (name, conditions, max_lost, max_latency) in scenarios {
+            let outcome = simulate(conditions, &mut Jitter::default());
+            report(name, &outcome);
+            assert!(
+                outcome.lost_percent <= max_lost,
+                "{name}: too much audio lost"
+            );
+            assert!(
+                outcome.mean_latency_ms <= max_latency,
+                "{name}: latency too high"
+            );
+            assert!(
+                outcome.final_latency_ms <= max_latency * 1.5,
+                "{name}: latency grew"
+            );
+        }
+    }
+
+    #[test]
+    fn mixer_plays_jittery_wifi_stream_without_gaps_in_real_time() {
+        // Output consumes in 40 ms chunks at exactly real time, like a PipeWire sink.
+        struct Output {
+            started: Option<Instant>,
+            written: u32,
+        }
+        impl Playback for Output {
+            fn start(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn write(&mut self, _: &[u8]) -> std::io::Result<()> {
+                let started = *self.started.get_or_insert_with(Instant::now);
+                self.written += 1;
+                if self.written.is_multiple_of(4) {
+                    let due = started + TICK * self.written;
+                    thread::sleep(due.saturating_duration_since(Instant::now()));
+                }
+                Ok(())
+            }
+            fn close(&mut self) {}
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (tx, rx) = mpsc::sync_channel(MIX_QUEUE);
+        let (mixer_stop, mixer_status) = (stop.clone(), status.clone());
+        let mixer = thread::spawn(move || {
+            mix(
+                rx,
+                Output {
+                    started: None,
+                    written: 0,
+                },
+                &mixer_stop,
+                &mixer_status,
+            )
+        });
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
+        let mut encoded = [0; 1000];
+        let size = encoder.encode(&[1000; PCM_SAMPLES], &mut encoded).unwrap();
+        // Captured in 20 ms chunks, each packet delayed 0-40 ms by "Wi-Fi".
+        let mut due: Vec<(Duration, u64)> = (0..550u64)
+            .map(|sequence| {
+                let captured = TICK * (sequence as u32 / 2 * 2 + 2);
+                let jitter = Duration::from_millis(sequence * 7919 % 41);
+                (captured + jitter, sequence)
+            })
+            .collect();
+        due.sort();
+        let started = Instant::now();
+        for (at, sequence) in due {
+            thread::sleep((started + at).saturating_duration_since(Instant::now()));
+            tx.send(Frame {
+                stream: [7; 16],
+                sequence,
+                opus: encoded[..size].to_vec(),
+                received: Instant::now(),
+            })
+            .unwrap();
+        }
+        let quality = status.lock().unwrap().clone();
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        mixer.join().unwrap().unwrap();
+        let lost = quality
+            .audio_loss_percent
+            .expect("quality reported after 5 s");
+        assert!(lost < 1.0, "{lost}% of audio lost");
+        let buffer = quality.audio_buffer_ms.unwrap();
+        assert!((10..=150).contains(&buffer), "buffer {buffer} ms");
     }
 
     #[test]
@@ -1092,7 +1584,8 @@ mod tests {
         let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
         let mut encoded = [0; 1000];
         let mut packets = Vec::new();
-        for frame in 0..3 {
+        // Enough frames for the jitter buffer to start playback.
+        for frame in 0..JITTER_START_FRAMES + 2 {
             let pcm: Vec<i16> = (0..PCM_SAMPLES)
                 .map(|i| {
                     let phase = ((frame * FRAME_SAMPLES + i / 2) as f32) * 0.06545;
