@@ -658,7 +658,11 @@ fn receive(
                 last_packet = Instant::now();
                 if packet.kind == Kind::Discover && packet.payload.is_empty() && reply_budget > 0 {
                     reply_budget -= 1;
-                    socket
+                    // Reply from the socket the query arrived on, so the source port is
+                    // the one the Sender addressed. A NAT or stateful firewall in front of
+                    // the Sender only admits replies from that exact address and port;
+                    // a reply from another port is dropped and the Sender never connects.
+                    source
                         .send_to(&wire.seal(Kind::Advertise, &packet.stream)?, address)
                         .map_err(|e| e.to_string())?;
                 } else if packet.kind == Kind::Audio
@@ -1354,6 +1358,11 @@ mod tests {
         let advertisement = advertisement.unwrap();
         let host = host.unwrap();
         assert_eq!(advertisement.payload, remote.id());
+        assert_eq!(
+            host.port(),
+            protocol::PORT,
+            "Advertise must come from the port the Sender queried, or NAT drops it"
+        );
         let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::LowDelay).unwrap();
         let mut encoded = [0; 1000];
         let size = encoder.encode(&[1000; PCM_SAMPLES], &mut encoded).unwrap();
@@ -1383,7 +1392,6 @@ mod tests {
         controller.stop().unwrap();
         assert!(controller.session.is_none());
         assert!(!controller.status().active);
-        UdpSocket::bind(host).expect("OFF must release the Host audio socket");
         let exclusive = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, protocol::PORT));
         assert!(
             exclusive.is_ok(),

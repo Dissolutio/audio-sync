@@ -128,8 +128,10 @@ requirements belong to the Spotify client, not this application.
 
 ## Transport, latency, and security
 
-- IPv4 multicast discovery uses `239.255.73.21:45873/UDP`, TTL 1. Audio and replies
-  use dynamically assigned unicast UDP ports. Allow these only on your trusted LAN;
+- IPv4 multicast discovery uses `239.255.73.21:45873/UDP`, TTL 1. The Host answers
+  from port 45873 and receives audio there; the Sender uses a dynamically assigned
+  unicast UDP port. Replying from the queried port lets a Sender behind a NAT or
+  travel router connect. Allow these only on your trusted LAN;
   guest Wi-Fi isolation, multicast filtering, VPNs, or firewalls can block discovery.
   The system chooses the multicast interface. If multicast is blocked, enter the
   Host's current LAN IPv4 address in the optional Sender field; discovery queries
