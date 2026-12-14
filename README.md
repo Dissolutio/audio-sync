@@ -20,7 +20,7 @@ For Ubuntu 24.04:
 ```sh
 sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev \
   libayatana-appindicator3-dev librsvg2-dev patchelf libopus-dev pulseaudio-utils
-npm install --package-lock=false
+npm ci
 npm run tauri dev
 ```
 
@@ -49,7 +49,7 @@ Install **Node.js 18 or newer** (with npm) using
 [NodeSource](https://github.com/nodesource/distributions#installation-instructions);
 22.04's default apt Node.js is version 12, too old for `@tauri-apps/cli` v2.
 Open a new shell if needed, check `rustc --version` and `node --version`, then
-run `npm install --package-lock=false` and `npm run tauri dev` from the repository
+run `npm ci` and `npm run tauri dev` from the repository
 root.
 
 The 22.04 `pulseaudio-utils` package (15.99.1) supports `pactl --format=json`
@@ -189,6 +189,12 @@ forces a deeper buffer. To check it on a Host using Wi-Fi, run
 turned off until the next reboot with `sudo iw dev <interface> set power_save off`.
 
 ## Validation
+
+CI (`.github/workflows/ci.yml`) runs all of the checks below on every pull request
+and push to `main`, on Ubuntu 22.04 (the base of Pop!_OS 22.04), including the
+hardware-dependent tests in a disposable PulseAudio session. `Cargo.lock` and
+`package-lock.json` are committed so local builds and CI use the same dependency
+versions; use `npm ci` and `cargo ... --locked` to keep it that way.
 
 ```sh
 npm run check
