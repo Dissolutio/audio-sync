@@ -1,6 +1,6 @@
 //! Private persistent settings and the XDG desktop autostart entry.
 
-use crate::engine::Role;
+use crate::{engine::Role, network::NetworkId};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -19,6 +19,30 @@ pub struct Settings {
     pub key: Option<String>,
     pub host: Option<Ipv4Addr>,
     pub start_on_login: bool,
+    /// Networks on which the Host may listen (identified by router MAC).
+    pub trusted_networks: Vec<NetworkId>,
+    /// Let the Host listen on any network. Off by default.
+    pub allow_any_network: bool,
+}
+
+impl Settings {
+    /// The Host's network policy: `None` allows any network, otherwise the trusted ids.
+    pub fn trusted_network_ids(&self) -> Option<Vec<String>> {
+        (!self.allow_any_network)
+            .then(|| self.trusted_networks.iter().map(|n| n.id.clone()).collect())
+    }
+
+    /// Adds (or relabels) a trusted network.
+    pub fn trust(&mut self, network: NetworkId) {
+        match self
+            .trusted_networks
+            .iter_mut()
+            .find(|n| n.id == network.id)
+        {
+            Some(existing) => existing.label = network.label,
+            None => self.trusted_networks.push(network),
+        }
+    }
 }
 
 fn config_home() -> Result<PathBuf, String> {
@@ -288,6 +312,37 @@ mod tests {
     }
 
     #[test]
+    fn older_settings_default_to_trusted_networks_only() {
+        // A config.json written before trusted networks existed.
+        let settings: Settings =
+            serde_json::from_str(r#"{"role":"host","key":null,"host":null,"start_on_login":true}"#)
+                .unwrap();
+        assert!(!settings.allow_any_network);
+        assert_eq!(settings.trusted_network_ids(), Some(vec![]));
+    }
+
+    #[test]
+    fn trusting_a_network_twice_keeps_one_entry_with_the_new_label() {
+        let mut settings = Settings::default();
+        let network = |label: &str| NetworkId {
+            id: "bc:9a:8e:e7:c8:14".into(),
+            label: label.into(),
+        };
+        settings.trust(network("router 192.168.1.254 via wlo1"));
+        settings.trust(network("router 192.168.1.1 via wlo1"));
+        assert_eq!(
+            settings.trusted_networks,
+            vec![network("router 192.168.1.1 via wlo1")]
+        );
+        assert_eq!(
+            settings.trusted_network_ids(),
+            Some(vec!["bc:9a:8e:e7:c8:14".to_string()])
+        );
+        settings.allow_any_network = true;
+        assert_eq!(settings.trusted_network_ids(), None);
+    }
+
+    #[test]
     fn settings_round_trip_and_forget_key() {
         let home = TestHome::new();
         let default = load_at(&home.0).unwrap();
@@ -298,6 +353,11 @@ mod tests {
             key: Some("example key".into()),
             host: Some("192.0.2.1".parse().unwrap()),
             start_on_login: true,
+            trusted_networks: vec![NetworkId {
+                id: "94:83:c4:01:02:03".into(),
+                label: "router 192.168.8.1 via wlo1".into(),
+            }],
+            allow_any_network: false,
         };
         save_at(&home.0, &settings).unwrap();
         let path = home.0.join("audio-sync/config.json");
@@ -318,6 +378,7 @@ mod tests {
         assert_eq!(loaded.host, settings.host);
         assert_eq!(loaded.key, settings.key);
         assert!(loaded.start_on_login);
+        assert_eq!(loaded.trusted_networks, settings.trusted_networks);
         let forgotten = forget_key_at(&home.0).unwrap();
         assert!(forgotten.key.is_none());
         assert!(forgotten.role == Some(Role::Sender));

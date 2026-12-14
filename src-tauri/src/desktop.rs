@@ -1,6 +1,7 @@
 use crate::{
     audio, config,
     engine::{Config, Controller, NetworkState, Role, Status},
+    network::{self, NetworkId},
     protocol,
 };
 use serde::Serialize;
@@ -100,8 +101,13 @@ fn pairing_key() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn start(app: tauri::AppHandle, config: Config) -> Result<(), String> {
+async fn start(app: tauri::AppHandle, mut config: Config) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        config.trusted_networks = {
+            let settings_lock = app.state::<SettingsLock>();
+            let _guard = settings_lock.0.lock().unwrap();
+            config::load()?.trusted_network_ids()
+        };
         let state = app.state::<Mutex<AppState>>();
         let mut state = state.lock().unwrap();
         state.startup = None;
@@ -139,7 +145,103 @@ fn saved_engine_config(settings: &config::Settings) -> Option<Config> {
         role: settings.role?,
         key,
         host: settings.host,
+        trusted_networks: settings.trusted_network_ids(),
     })
+}
+
+#[derive(Serialize)]
+struct NetworkInfo {
+    /// The network this laptop is on now, if it can be identified.
+    current: Option<NetworkId>,
+    current_trusted: bool,
+    trusted: Vec<NetworkId>,
+    allow_any_network: bool,
+}
+
+#[tauri::command]
+fn network_info(lock: tauri::State<'_, SettingsLock>) -> Result<NetworkInfo, String> {
+    let settings = {
+        let _guard = lock.0.lock().unwrap();
+        config::load()?
+    };
+    let current = network::current();
+    Ok(NetworkInfo {
+        current_trusted: current
+            .as_ref()
+            .is_some_and(|n| settings.trusted_networks.iter().any(|t| t.id == n.id)),
+        current,
+        trusted: settings.trusted_networks,
+        allow_any_network: settings.allow_any_network,
+    })
+}
+
+/// Saves a change to the network policy, then restarts a running Host so the change
+/// applies now (a paused Host starts listening once its network is trusted).
+fn update_network_policy(
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&mut config::Settings) -> Result<(), String>,
+) -> Result<(), String> {
+    let settings = {
+        let settings_lock = app.state::<SettingsLock>();
+        let _guard = settings_lock.0.lock().unwrap();
+        let mut settings = config::load()?;
+        change(&mut settings)?;
+        config::save(&settings)?;
+        settings
+    };
+    let state = app.state::<Mutex<AppState>>();
+    let mut state = state.lock().unwrap();
+    let status = current_status(&state);
+    if status.active && status.role == Some(Role::Host) && state.startup.is_none() {
+        let Some(config) = saved_engine_config(&settings) else {
+            return Err("Saved. Turn the Host OFF and ON to apply it.".into());
+        };
+        state.controller.stop()?;
+        state.controller.start(config)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn trust_current_network(app: tauri::AppHandle) -> Result<NetworkId, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let network = network::current().ok_or(
+            "This network can't be identified (no router found). Connect to a network \
+             with a router, or allow any network.",
+        )?;
+        let trusted = network.clone();
+        update_network_policy(&app, move |settings| {
+            settings.trust(trusted);
+            Ok(())
+        })?;
+        Ok(network)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn forget_trusted_networks(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_network_policy(&app, |settings| {
+            settings.trusted_networks.clear();
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_allow_any_network(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_network_policy(&app, move |settings| {
+            settings.allow_any_network = enabled;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub fn run() {
@@ -153,7 +255,11 @@ pub fn run() {
             load_config,
             save_config,
             forget_key,
-            set_autostart
+            set_autostart,
+            network_info,
+            trust_current_network,
+            forget_trusted_networks,
+            set_allow_any_network
         ])
         .setup(|app| {
             let controller =
@@ -259,6 +365,7 @@ pub fn run() {
                             NetworkState::Connected => "Sender streaming",
                             NetworkState::Reconnecting => "Sender reconnecting",
                             NetworkState::Listening => "Host listening",
+                            NetworkState::Untrusted => "Host paused (untrusted network)",
                             NetworkState::Idle => "ON",
                         }
                     };

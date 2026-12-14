@@ -50,6 +50,28 @@
         <p>For Spotify, run the Spotify desktop app on the Host. On Android, select that
           laptop in Spotify Connect. The phone is a remote, not an audio source.</p>
       </section>
+      <section>
+        <h2>Trusted networks (Host)</h2>
+        <p id="network-info">Checking this network…</p>
+        <button id="trust-network" type="button">Trust this network</button>
+        <button id="forget-networks" type="button">Forget trusted networks</button>
+        <label class="option" for="allow-any-network">
+          <input id="allow-any-network" type="checkbox" />
+          Let the Host listen on any network (not recommended)
+        </label>
+        <small>The Host opens its network port only on networks you trust, such as home or
+          your travel router. Anywhere else (hotels, cafés) it stays paused until you trust
+          that network. Senders are not affected.</small>
+        <details>
+          <summary>Optional: firewall commands for extra protection</summary>
+          <p>Pop!_OS's firewall is off by default. These commands turn it on, block incoming
+            connections, and let Audio Sync in only from your own network. Turning the firewall
+            on also blocks other incoming services (for example SSH or file sharing) unless you
+            allow them too. Run them once in a terminal; they stay in effect after reboots.</p>
+          <pre id="firewall-commands"></pre>
+          <small id="firewall-note"></small>
+        </details>
+      </section>
       <small>Linux · PulseAudio / PipeWire-Pulse · Closing this window keeps the tray running.
         Use OFF or Quit to restore Sender audio. OFF stops audio and network work.</small>
       <button id="hide" type="button">Hide to tray</button>

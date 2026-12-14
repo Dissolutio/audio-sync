@@ -1,5 +1,6 @@
 use crate::{
     audio::{self, Processes},
+    network::{self, NetworkId},
     protocol::{self, FRAME_SAMPLES, Kind, MAX_PACKET, PCM_SAMPLES, Wire},
 };
 use opus::{Application, Channels, Decoder, Encoder};
@@ -50,6 +51,10 @@ pub struct Config {
     pub key: String,
     #[serde(default)]
     pub host: Option<Ipv4Addr>,
+    /// Host only: router ids of networks it may listen on; `None` allows any network.
+    /// Filled from saved settings by the app, never from the webview.
+    #[serde(skip)]
+    pub trusted_networks: Option<Vec<String>>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -66,6 +71,8 @@ pub struct Status {
     /// Percentage of audio lost over the last few seconds: concealed or skipped on the
     /// Host, dropped before encoding on the Sender.
     pub audio_loss_percent: Option<f32>,
+    /// Host with trusted networks enforced: the network it is currently on.
+    pub network: Option<NetworkId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
@@ -77,6 +84,8 @@ pub enum NetworkState {
     Connected,
     Reconnecting,
     Listening,
+    /// Host paused: the current network is not trusted, so nothing is listening.
+    Untrusted,
 }
 
 pub struct Controller {
@@ -138,7 +147,13 @@ impl Controller {
         };
         let worker = thread::spawn(move || {
             let result = match config.role {
-                Role::Host => host(wire, &thread_stop, &thread_processes, &status),
+                Role::Host => host(
+                    wire,
+                    config.trusted_networks,
+                    &thread_stop,
+                    &thread_processes,
+                    &status,
+                ),
                 Role::Sender => sender(
                     config.key,
                     config.host.unwrap_or(protocol::GROUP),
@@ -624,13 +639,86 @@ struct Frame {
     received: Instant,
 }
 
+/// How often a listening Host re-checks which network it is on.
+const NETWORK_CHECK: Duration = Duration::from_secs(3);
+/// How long the network may be unidentifiable (router not resolved) before a listening
+/// Host stops, rather than treating a brief ARP gap as a network change.
+const NETWORK_UNKNOWN_GRACE: Duration = Duration::from_secs(10);
+/// How often a paused Host checks whether it is now on a trusted network.
+const UNTRUSTED_RECHECK: Duration = Duration::from_secs(2);
+
+/// Stops a listening Host when its laptop moves to a different network.
+struct NetworkGuard {
+    expected: Option<String>,
+    checked: Instant,
+    unknown_since: Option<Instant>,
+}
+
+impl NetworkGuard {
+    fn new(expected: Option<String>) -> Self {
+        Self {
+            expected,
+            checked: Instant::now(),
+            unknown_since: None,
+        }
+    }
+
+    fn still_trusted(&mut self) -> bool {
+        let Some(expected) = &self.expected else {
+            return true;
+        };
+        if self.checked.elapsed() < NETWORK_CHECK {
+            return true;
+        }
+        self.checked = Instant::now();
+        match network::current() {
+            Some(current) if &current.id == expected => {
+                self.unknown_since = None;
+                true
+            }
+            Some(_) => false,
+            None => {
+                let since = *self.unknown_since.get_or_insert_with(Instant::now);
+                since.elapsed() < NETWORK_UNKNOWN_GRACE
+            }
+        }
+    }
+}
+
 fn host(
     mut wire: Wire,
+    trusted: Option<Vec<String>>,
     stop: &Arc<AtomicBool>,
     processes: &Processes,
     status: &Arc<Mutex<Status>>,
 ) -> Result<(), String> {
     while !stop.load(Ordering::Acquire) {
+        // Listen only on a trusted network, unless the user allowed any network.
+        let expected = match &trusted {
+            None => None,
+            Some(trusted) => {
+                let current = network::current();
+                let allowed = current.as_ref().is_some_and(|n| trusted.contains(&n.id));
+                {
+                    let mut status = status.lock().unwrap();
+                    status.network_state = if allowed {
+                        NetworkState::Listening
+                    } else {
+                        NetworkState::Untrusted
+                    };
+                    status.network.clone_from(&current);
+                    if !allowed {
+                        status.peers = 0;
+                    }
+                }
+                if !allowed {
+                    processes.cleanup();
+                    wait_or_stop(stop, UNTRUSTED_RECHECK);
+                    continue;
+                }
+                current.map(|n| n.id)
+            }
+        };
         let socket = match data_socket() {
             Ok(socket) => socket,
             Err(error) => {
@@ -659,7 +747,15 @@ fn host(
                 continue;
             }
         };
-        let result = host_attempt(socket, discovery, &mut wire, stop, processes, status);
+        let result = host_attempt(
+            socket,
+            discovery,
+            &mut wire,
+            NetworkGuard::new(expected),
+            stop,
+            processes,
+            status,
+        );
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -677,6 +773,7 @@ fn host_attempt(
     socket: UdpSocket,
     discovery: UdpSocket,
     wire: &mut Wire,
+    mut network_guard: NetworkGuard,
     stop: &Arc<AtomicBool>,
     processes: &Processes,
     status: &Arc<Mutex<Status>>,
@@ -699,7 +796,15 @@ fn host_attempt(
         )
     });
     let result = receive(
-        &socket, &discovery, wire, stop, processes, status, &tx, &mixer,
+        &socket,
+        &discovery,
+        wire,
+        &mut network_guard,
+        stop,
+        processes,
+        status,
+        &tx,
+        &mixer,
     );
     mixer_stop.store(true, Ordering::Release);
     drop(tx);
@@ -713,6 +818,7 @@ fn receive(
     socket: &UdpSocket,
     discovery: &UdpSocket,
     wire: &mut Wire,
+    network_guard: &mut NetworkGuard,
     stop: &AtomicBool,
     processes: &Processes,
     status: &Mutex<Status>,
@@ -804,6 +910,10 @@ fn receive(
             processes.stop_playback();
         }
         if last_packet.elapsed() >= NETWORK_IDLE_REBIND {
+            return Ok(());
+        }
+        if !network_guard.still_trusted() {
+            // Moved to another network: close the port and re-check trust.
             return Ok(());
         }
         if !had_input {
@@ -1869,6 +1979,7 @@ mod tests {
                     role: Role::Host,
                     key: "invalid".into(),
                     host: None,
+                    trusted_networks: None,
                 })
                 .is_err()
         );
@@ -1877,8 +1988,80 @@ mod tests {
         controller.stop().unwrap();
     }
 
+    /// Serialises unit tests that start a Host, which binds the fixed discovery port.
+    static HOST_PORT: Mutex<()> = Mutex::new(());
+
+    fn temp_journal() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "audio-sync-test-{:?}",
+            protocol::random_id().unwrap()
+        ))
+    }
+
+    /// Whether nothing holds the Host's discovery port. The probe does not set
+    /// SO_REUSEADDR, so it cannot bind while a Host is listening.
+    fn host_port_is_free() -> bool {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        socket
+            .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, protocol::PORT)).into())
+            .is_ok()
+    }
+
+    fn host_config(trusted_networks: Option<Vec<String>>) -> Config {
+        Config {
+            role: Role::Host,
+            key: protocol::new_key().unwrap(),
+            host: None,
+            trusted_networks,
+        }
+    }
+
+    #[test]
+    fn host_on_untrusted_network_pauses_without_opening_its_port() {
+        let _port = HOST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut controller = Controller::new(temp_journal()).unwrap();
+        // No trusted networks, or only some other router: either way, not this network.
+        for trusted in [vec![], vec!["02:00:00:00:00:01".to_string()]] {
+            controller.start(host_config(Some(trusted))).unwrap();
+            wait_until(|| controller.status().network_state == NetworkState::Untrusted);
+            thread::sleep(UNTRUSTED_RECHECK + Duration::from_millis(200));
+            let status = controller.status();
+            assert!(status.active, "paused, not OFF");
+            assert_eq!(status.network_state, NetworkState::Untrusted);
+            assert!(
+                host_port_is_free(),
+                "an untrusted Host must not open its port"
+            );
+            controller.stop().unwrap();
+        }
+    }
+
+    #[test]
+    fn host_on_trusted_network_listens_and_reports_the_network() {
+        let _port = HOST_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let here = network::current().or_else(|| {
+            thread::sleep(Duration::from_millis(300));
+            network::current()
+        });
+        let Some(here) = here else {
+            eprintln!("skipped: this machine has no identifiable router");
+            return;
+        };
+        let mut controller = Controller::new(temp_journal()).unwrap();
+        controller
+            .start(host_config(Some(vec![here.id.clone()])))
+            .unwrap();
+        wait_until(|| !host_port_is_free());
+        let status = controller.status();
+        assert_eq!(status.network_state, NetworkState::Listening);
+        assert_eq!(status.network, Some(here));
+        controller.stop().unwrap();
+        assert!(host_port_is_free(), "OFF closes the port");
+    }
+
     #[test]
     fn start_defers_audio_and_socket_validation_to_worker() {
+        let _port = HOST_PORT.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!(
             "audio-sync-test-{:?}",
             protocol::random_id().unwrap()
@@ -1889,6 +2072,7 @@ mod tests {
                 role: Role::Sender,
                 key: protocol::new_key().unwrap(),
                 host: Some(Ipv4Addr::LOCALHOST),
+                trusted_networks: None,
             })
             .unwrap();
         assert_eq!(controller.status().network_state, NetworkState::Searching);
@@ -1901,6 +2085,7 @@ mod tests {
                 role: Role::Host,
                 key: protocol::new_key().unwrap(),
                 host: None,
+                trusted_networks: None,
             })
             .unwrap();
         assert_eq!(controller.status().network_state, NetworkState::Listening);
@@ -1936,6 +2121,7 @@ mod tests {
                 role: Role::Host,
                 key: key.clone(),
                 host: None,
+                trusted_networks: None,
             })
             .unwrap();
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
@@ -2057,6 +2243,7 @@ mod tests {
                 role: Role::Host,
                 key: key.clone(),
                 host: None,
+                trusted_networks: None,
             })
             .unwrap();
         thread::sleep(OUTPUT_IDLE * 2);
@@ -2162,6 +2349,7 @@ mod tests {
                 role: Role::Sender,
                 key,
                 host: Some(Ipv4Addr::LOCALHOST),
+                trusted_networks: None,
             })
             .unwrap();
         let mut buffer = [0; MAX_PACKET];
@@ -2269,6 +2457,7 @@ mod tests {
                 role: Role::Sender,
                 key: protocol::new_key().unwrap(),
                 host: Some(Ipv4Addr::LOCALHOST),
+                trusted_networks: None,
             })
             .unwrap();
         thread::sleep(Duration::from_millis(30));
