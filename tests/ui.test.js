@@ -7,11 +7,13 @@ const source = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 
 async function ui(initialStatus, savedSettings = {
   config: null, autostart: false,
-}, failures = {}) {
+}, failures = {}, networkInfo = undefined) {
   const elements = new Map();
   for (const id of [
     "settings", "role", "key", "host", "toggle", "error", "status", "generate", "reveal",
     "hide", "autostart", "settings-feedback", "save-settings", "forget-key",
+    "network-info", "trust-network", "forget-networks", "allow-any-network",
+    "firewall-commands", "firewall-note",
   ]) {
     elements.set(id, {
       value: id === "role" ? "host" : "",
@@ -38,6 +40,16 @@ async function ui(initialStatus, savedSettings = {
         if (command === "stop") state = { active: false, peers: 0 };
         if (command === "start") state = { active: true, role: args.config.role, peers: 0 };
         if (command === "pairing_key") return "generated key";
+        if (command === "network_info") return networkInfo;
+        if (command === "trust_current_network") {
+          networkInfo = { ...networkInfo, current_trusted: true,
+            trusted: [...networkInfo.trusted, networkInfo.current] };
+          state = { ...state, network_state: "listening" };
+          return networkInfo.current;
+        }
+        if (command === "set_allow_any_network") {
+          networkInfo = { ...networkInfo, allow_any_network: args.enabled };
+        }
       } },
       window: { getCurrentWindow: () => ({ hide() {} }) },
     } },
@@ -190,4 +202,41 @@ test("status refresh preserves a configuration loading failure", async () => {
   );
   await refresh({ active: false, error: null });
   assert.match(elements.get("error").textContent, /Cannot read settings/);
+});
+
+const office = { id: "02:00:00:00:00:09", label: "router 10.4.7.1 via wlo1" };
+
+test("untrusted network: Host shows paused and can trust the network in one click", async () => {
+  const { elements, calls } = await ui(
+    { active: true, role: "host", peers: 0, network_state: "untrusted", network: office },
+    undefined, {},
+    { current: office, current_trusted: false, trusted: [], allow_any_network: false },
+  );
+  assert.match(elements.get("status").textContent, /paused: untrusted network \(router 10\.4\.7\.1 via wlo1\)/);
+  assert.match(elements.get("network-info").textContent, /is not trusted/);
+  assert.equal(elements.get("trust-network").disabled, false);
+  assert.equal(elements.get("forget-networks").disabled, true);
+  assert.match(elements.get("firewall-commands").textContent,
+    /sudo ufw allow from 10\.4\.7\.0\/24 to any port 45873 proto udp/);
+  await elements.get("trust-network").listeners.click();
+  assert.equal(calls.filter((call) => call.command === "trust_current_network").length, 1);
+  assert.match(elements.get("settings-feedback").textContent, /Trusted router 10\.4\.7\.1/);
+  assert.match(elements.get("network-info").textContent, /is trusted\. Trusted networks saved: 1/);
+  assert.equal(elements.get("trust-network").disabled, true);
+  assert.doesNotMatch(elements.get("status").textContent, /untrusted/);
+});
+
+test("unidentifiable network explains why, and allow-any is sent to the backend", async () => {
+  const { elements, calls } = await ui(
+    { active: false, peers: 0 }, undefined, {},
+    { current: null, current_trusted: false, trusted: [], allow_any_network: false },
+  );
+  assert.match(elements.get("network-info").textContent, /can't be identified/);
+  assert.equal(elements.get("trust-network").disabled, true);
+  assert.match(elements.get("firewall-note").textContent, /Replace 192\.168\.1\.0\/24/);
+  elements.get("allow-any-network").checked = true;
+  await elements.get("allow-any-network").listeners.change();
+  const call = calls.find((c) => c.command === "set_allow_any_network");
+  assert.deepEqual({ ...call.args }, { enabled: true });
+  assert.match(elements.get("network-info").textContent, /listens on any network/);
 });

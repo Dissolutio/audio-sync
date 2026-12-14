@@ -150,23 +150,52 @@ requirements belong to the Spotify client, not this application.
   devices, use a fresh key to revoke one, and do not use short passwords or PINs.
 - Packets are capped below 1400 bytes. The mixer caps peers at four and bounds
   ingress and per-stream jitter queues. Frames are 10 ms, 48 kHz stereo Opus at
-  128 kbit/s. A two-frame startup buffer, loss concealment, and bounded dropping/
-  rebuffering handle jitter and clock drift. Mixing saturates rather than wrapping
-  on overload; reduce source volumes if it clips.
+  128 kbit/s. An adaptive jitter buffer (see Latency expectations), Opus loss
+  concealment, and bounded trimming/rebuffering handle jitter and clock drift. Mixing
+  saturates rather than wrapping on overload; reduce source volumes if it clips.
 - Host playback is paced by the output, not a system-clock timer. Its Linux pipe is
   limited to 4096 bytes (about 21.3 ms at 48 kHz stereo s16), and `paplay` requests
-  10 ms server latency and processing intervals. One additional 10 ms frame can be
-  in the mixer while a write blocks. The encoded ingress queue is limited to 12
-  frames total, and each peer's jitter queue to three frames; overflow drops frames.
+  30 ms server latency. One additional 10 ms frame can be in the mixer while a write
+  blocks. The encoded ingress queue holds 128 frames and each peer's jitter buffer
+  at most 300 ms; beyond that the oldest audio is dropped.
   These limits exclude audio-server/device buffers, including Bluetooth buffering,
   which are controlled by the system. The player is removed after 250 ms without
   received frames, allowing the sink to idle. Host playback requires a Linux kernel
   that can create a 4096-byte pipe (normally a 4 KiB page size); on systems with
   larger minimum pipe sizes it waits for output instead of allowing extra buffering.
-- The target is roughly **30–50 ms LAN latency**, not a guarantee. OS buffering,
+- The target is roughly **30–180 ms of network and buffering latency** (see Latency
+  expectations), not a guarantee. OS buffering,
   Wi-Fi, and especially Bluetooth output add latency. Cross-device/sample-accurate
   synchronization and acoustic echo cancellation are not implemented. Hardware
   latency and PipeWire compatibility need testing on your actual devices.
+
+### Trusted networks and the firewall
+
+The Host opens UDP 45873 only on networks you have trusted. A network is recognised
+by the hardware (MAC) address of its router, read from `/proc` without special
+permissions, so it works for Wi-Fi and wired networks. On any other network (hotel,
+café, a friend's Wi-Fi) the Host stays ON but paused, with nothing listening, and the
+window shows **Trust this network**. If the laptop moves to another network while
+listening, the Host closes the port within a few seconds. Trusted networks can be
+forgotten, or the check turned off with "Let the Host listen on any network". A
+network without a router (for example a direct cable between the laptops) can't be
+identified, so it needs that option. Senders are not restricted. Someone on a hostile
+network can imitate a router's MAC; even then, every packet is still authenticated
+by the pairing key.
+
+For defence in depth you can also enable the firewall once (the app shows these
+commands with your network filled in, under "Trusted networks"). Pop!_OS ships `ufw`
+inactive. Enabling it with a default deny also blocks other incoming services, such as
+SSH, unless you allow them:
+
+```sh
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow from 192.168.1.0/24 to any port 45873 proto udp  # your network
+sudo ufw enable
+```
+
+The app doesn't manage the firewall itself, because that requires root.
 
 ### Latency expectations
 

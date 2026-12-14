@@ -20,3 +20,7 @@ button:disabled { cursor: default; opacity: .6; }
 #settings-feedback { min-height: 1em; }
 #error { color: #ffb6b6; overflow-wrap: anywhere; }
 small { font-size: .78rem; color: #bdc9dc; }
+details { margin-top: 12px; }
+summary { cursor: pointer; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; padding: 9px;
+  background: #0f151f; border-radius: 4px; font-size: .8rem; }
