@@ -10,9 +10,6 @@ lerna-debug.log*
 node_modules
 src-tauri/target
 src-tauri/gen
-# Lockfiles are not tracked in this initial implementation.
-Cargo.lock
-package-lock.json
 dist
 dist-ssr
 *.local
