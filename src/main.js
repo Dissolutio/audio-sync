@@ -48,10 +48,18 @@ function guessSubnet(label) {
   return match ? `${match[1]}.${match[2]}.${match[3]}.0/24` : null;
 }
 
+// A network as listed among trusted ones: its name without the router detail, e.g.
+// `Wi-Fi “Beryl-7”`, or the technical label for entries saved without a name.
+function shortName(network) {
+  return network.name ? network.label.replace(/ \(router [^)]*\)$/, "") : network.label;
+}
+
 function renderNetwork(info) {
   if (!info) return;
   const count = info.trusted.length;
-  const trustedText = ` Trusted networks saved: ${count}.`;
+  const trustedText = count
+    ? ` Trusted: ${info.trusted.map(shortName).join(", ")}.`
+    : " No trusted networks yet.";
   if (info.allow_any_network) {
     networkInfo.textContent = `The Host listens on any network.${trustedText}`;
   } else if (!info.current) {
@@ -64,6 +72,9 @@ function renderNetwork(info) {
       + `stays paused here.${trustedText}`;
   }
   trustNetwork.disabled = busy || !info.current || info.current_trusted;
+  trustNetwork.textContent = info.current?.name
+    ? `Trust “${info.current.name}”`
+    : "Trust this network";
   forgetNetworks.disabled = busy || count === 0;
   allowAnyNetwork.checked = info.allow_any_network;
   const subnet = guessSubnet(info.current?.label);

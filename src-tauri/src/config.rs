@@ -327,6 +327,7 @@ mod tests {
         let network = |label: &str| NetworkId {
             id: "bc:9a:8e:e7:c8:14".into(),
             label: label.into(),
+            name: None,
         };
         settings.trust(network("router 192.168.1.254 via wlo1"));
         settings.trust(network("router 192.168.1.1 via wlo1"));
@@ -356,6 +357,7 @@ mod tests {
             trusted_networks: vec![NetworkId {
                 id: "94:83:c4:01:02:03".into(),
                 label: "router 192.168.8.1 via wlo1".into(),
+                name: None,
             }],
             allow_any_network: false,
         };
