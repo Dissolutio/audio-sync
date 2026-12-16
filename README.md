@@ -175,7 +175,11 @@ The Host opens UDP 45873 only on networks you have trusted. A network is recogni
 by the hardware (MAC) address of its router, read from `/proc` without special
 permissions, so it works for Wi-Fi and wired networks. On any other network (hotel,
 café, a friend's Wi-Fi) the Host stays ON but paused, with nothing listening, and the
-window shows **Trust this network**. If the laptop moves to another network while
+window shows **Trust this network**. Networks are shown by the name you know: the
+Wi-Fi name (for example `Wi-Fi “Beryl-7”`), or for a cable the NetworkManager
+connection name (for example `Wired “Wired connection 1”`), with the router's address.
+The name is for display only; trust is still decided by the router, so trusting a
+travel router once covers both its Wi-Fi and its wired ports. If the laptop moves to another network while
 listening, the Host closes the port within a few seconds. Trusted networks can be
 forgotten, or the check turned off with "Let the Host listen on any network". A
 network without a router (for example a direct cable between the laptops) can't be

@@ -697,7 +697,9 @@ fn host(
         let expected = match &trusted {
             None => None,
             Some(trusted) => {
-                let current = network::current();
+                // Named, so a paused Host can say which network it's on; the name is
+                // cached briefly and never affects the trust decision.
+                let current = network::current_named();
                 let allowed = current.as_ref().is_some_and(|n| trusted.contains(&n.id));
                 {
                     let mut status = status.lock().unwrap();
@@ -2054,7 +2056,9 @@ mod tests {
         wait_until(|| !host_port_is_free());
         let status = controller.status();
         assert_eq!(status.network_state, NetworkState::Listening);
-        assert_eq!(status.network, Some(here));
+        // Compare the router, not the label: the Host's label may include a Wi-Fi or
+        // connection name where NetworkManager is available.
+        assert_eq!(status.network.map(|n| n.id), Some(here.id));
         controller.stop().unwrap();
         assert!(host_port_is_free(), "OFF closes the port");
     }

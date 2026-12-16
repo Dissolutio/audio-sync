@@ -160,11 +160,24 @@ struct NetworkInfo {
 
 #[tauri::command]
 fn network_info(lock: tauri::State<'_, SettingsLock>) -> Result<NetworkInfo, String> {
+    let current = network::current_named();
     let settings = {
         let _guard = lock.0.lock().unwrap();
-        config::load()?
+        let mut settings = config::load()?;
+        // Refresh the saved label of the current trusted network once its name is known
+        // (e.g. entries trusted before names were shown).
+        if let Some(current) = current.as_ref().filter(|n| n.name.is_some())
+            && let Some(saved) = settings
+                .trusted_networks
+                .iter_mut()
+                .find(|t| t.id == current.id)
+            && saved != current
+        {
+            *saved = current.clone();
+            config::save(&settings)?;
+        }
+        settings
     };
-    let current = network::current();
     Ok(NetworkInfo {
         current_trusted: current
             .as_ref()
@@ -205,7 +218,7 @@ fn update_network_policy(
 #[tauri::command]
 async fn trust_current_network(app: tauri::AppHandle) -> Result<NetworkId, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let network = network::current().ok_or(
+        let network = network::current_named().ok_or(
             "This network can't be identified (no router found). Connect to a network \
              with a router, or allow any network.",
         )?;

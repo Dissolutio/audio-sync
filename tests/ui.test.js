@@ -221,7 +221,7 @@ test("untrusted network: Host shows paused and can trust the network in one clic
   await elements.get("trust-network").listeners.click();
   assert.equal(calls.filter((call) => call.command === "trust_current_network").length, 1);
   assert.match(elements.get("settings-feedback").textContent, /Trusted router 10\.4\.7\.1/);
-  assert.match(elements.get("network-info").textContent, /is trusted\. Trusted networks saved: 1/);
+  assert.match(elements.get("network-info").textContent, /is trusted\. Trusted: router 10\.4\.7\.1 via wlo1\./);
   assert.equal(elements.get("trust-network").disabled, true);
   assert.doesNotMatch(elements.get("status").textContent, /untrusted/);
 });
@@ -239,4 +239,29 @@ test("unidentifiable network explains why, and allow-any is sent to the backend"
   const call = calls.find((c) => c.command === "set_allow_any_network");
   assert.deepEqual({ ...call.args }, { enabled: true });
   assert.match(elements.get("network-info").textContent, /listens on any network/);
+});
+
+test("networks are shown by their Wi-Fi or connection name", async () => {
+  const beryl = {
+    id: "94:83:c4:01:02:03", name: "Beryl-7", label: "Wi-Fi “Beryl-7” (router 192.168.8.1)",
+  };
+  const home = {
+    id: "bc:9a:8e:e7:c8:14", name: "It Hertz when IP",
+    label: "Wi-Fi “It Hertz when IP” (router 192.168.1.254)",
+  };
+  const { elements } = await ui(
+    { active: true, role: "host", peers: 0, network_state: "untrusted", network: beryl },
+    undefined, {},
+    { current: beryl, current_trusted: false, trusted: [home], allow_any_network: false },
+  );
+  assert.match(elements.get("status").textContent, /paused: untrusted network \(Wi-Fi “Beryl-7”/);
+  assert.equal(elements.get("trust-network").textContent, "Trust “Beryl-7”");
+  assert.match(elements.get("network-info").textContent,
+    /This network \(Wi-Fi “Beryl-7” \(router 192\.168\.8\.1\)\) is not trusted/);
+  assert.match(elements.get("network-info").textContent, /Trusted: Wi-Fi “It Hertz when IP”\./);
+  assert.match(elements.get("firewall-commands").textContent, /allow from 192\.168\.8\.0\/24/);
+  await elements.get("trust-network").listeners.click();
+  assert.match(elements.get("settings-feedback").textContent, /Trusted Wi-Fi “Beryl-7”/);
+  assert.match(elements.get("network-info").textContent,
+    /Trusted: Wi-Fi “It Hertz when IP”, Wi-Fi “Beryl-7”\./);
 });
